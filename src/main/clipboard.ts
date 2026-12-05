@@ -1,7 +1,8 @@
 import { clipboard } from 'electron'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, promises as fsp, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { basename, join, posix } from 'path'
+import { randomUUID } from 'crypto'
 import { isLocal } from './pty'
 import { getSftp } from './ssh'
 import { promisify } from './files'
@@ -21,9 +22,10 @@ async function stageBytes(tabId: string, name: string, data: Buffer): Promise<st
     return path
   }
   // SSH tabs: the program reading the path runs on the server, so the file must live there.
+  // Restrict permissions to owner-only since /tmp is world-readable on shared hosts.
   const sftp = await getSftp(tabId)
   const remote = posix.join('/tmp', name)
-  await promisify((cb) => sftp.writeFile(remote, data, cb))
+  await promisify((cb) => sftp.writeFile(remote, data, { mode: 0o600 }, cb))
   return remote
 }
 
@@ -31,14 +33,23 @@ async function stageBytes(tabId: string, name: string, data: Buffer): Promise<st
 export async function stageClipboardImage(tabId: string): Promise<string | null> {
   const image = clipboard.readImage()
   if (image.isEmpty()) return null
-  return stageBytes(tabId, `kterminal-clip-${Date.now()}.png`, image.toPNG())
+  const name = `kterminal-clip-${Date.now()}-${randomUUID().slice(0, 6)}.png`
+  return stageBytes(tabId, name, image.toPNG())
 }
 
-/** Local tabs use the dropped files as-is; SSH tabs get them uploaded to /tmp first. */
+/** Local tabs use the dropped files as-is; SSH tabs stream them to /tmp with 0600 permissions. */
 export async function stageDroppedFiles(tabId: string, paths: string[]): Promise<string[]> {
   if (isLocal(tabId)) return paths
+  const sftp = await getSftp(tabId)
   const out: string[] = []
-  for (const p of paths) out.push(await stageBytes(tabId, `kterminal-${Date.now()}-${basename(p)}`, readFileSync(p)))
+  for (const p of paths) {
+    const st = await fsp.stat(p)
+    if (st.isDirectory()) throw new Error(`不支持直接向终端拖入文件夹（${basename(p)}），请拖入文件面板上传`)
+    const remote = posix.join('/tmp', `kterminal-${Date.now()}-${randomUUID().slice(0, 6)}-${basename(p)}`)
+    await promisify((cb) => sftp.fastPut(p, remote, cb))
+    await promisify((cb) => sftp.chmod(remote, 0o600, cb)).catch(() => {})
+    out.push(remote)
+  }
   return out
 }
 

@@ -46,6 +46,8 @@ export interface Api {
     close(tabId: string): void
     onData(cb: (tabId: string, data: string) => void): () => void
     onClosed(cb: (tabId: string, reason?: string) => void): () => void
+    onVerifyHost(cb: (prompt: HostKeyPrompt) => void): () => void
+    replyVerifyHost(id: string, accepted: boolean): void
   }
   dialog: {
     openPrivateKey(): Promise<string | null>
@@ -125,6 +127,17 @@ export interface Api {
   }
   appVersion(): Promise<string>
   getPathForFile(file: File): string
+}
+
+export interface HostKeyPrompt {
+  id: string
+  tabId: string
+  host: string
+  port: number
+  keyType: string
+  fingerprint: string
+  /** Set when a previously trusted host presented a different key. */
+  previousFingerprint?: string
 }
 
 export interface ConfigImportResult {

@@ -1,6 +1,7 @@
 import { app } from 'electron'
-import { existsSync, readFileSync, writeFileSync } from 'fs'
+import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { writeJsonAtomic } from './atomic'
 
 export interface Settings {
   editorPath?: string
@@ -21,6 +22,6 @@ export function getSettings(): Settings {
 
 export function updateSettings(patch: Partial<Settings>): Settings {
   const next = { ...getSettings(), ...patch }
-  writeFileSync(filePath(), JSON.stringify(next, null, 2))
+  writeJsonAtomic(filePath(), next)
   return next
 }

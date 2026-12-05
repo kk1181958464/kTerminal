@@ -70,25 +70,40 @@ function pump(): void {
   }
 }
 
-async function planUpload(from: string, to: string): Promise<Step[]> {
-  const st = await fsp.stat(from)
+async function planUpload(from: string, to: string, job: Job, seen = new Set<string>()): Promise<Step[]> {
+  if (job.canceled) throw new Error('canceled')
+  const lst = await fsp.lstat(from)
+  let st = lst
+  if (lst.isSymbolicLink()) {
+    try {
+      st = await fsp.stat(from)
+    } catch {
+      return [] // dangling symlink
+    }
+  }
   if (!st.isDirectory()) return [{ kind: 'file', from, to, size: st.size }]
+  const real = await fsp.realpath(from).catch(() => from)
+  if (seen.has(real)) return [] // guard against symlink/junction cycles
+  seen.add(real)
   const steps: Step[] = [{ kind: 'dir', to }]
   for (const name of await fsp.readdir(from)) {
-    steps.push(...(await planUpload(join(from, name), posix.join(to, name))))
+    if (job.canceled) throw new Error('canceled')
+    steps.push(...(await planUpload(join(from, name), posix.join(to, name), job, seen)))
   }
   return steps
 }
 
-async function planDownload(sftp: SFTPWrapper, from: string, to: string): Promise<Step[]> {
+async function planDownload(sftp: SFTPWrapper, from: string, to: string, job: Job): Promise<Step[]> {
+  if (job.canceled) throw new Error('canceled')
   const st = await promisify<Stats>((cb) => sftp.stat(from, cb))
   if (!st.isDirectory()) return [{ kind: 'file', from, to, size: st.size }]
   const steps: Step[] = [{ kind: 'dir', to }]
   const items = await promisify<FileEntryWithStats[]>((cb) => sftp.readdir(from, cb))
   for (const i of items) {
+    if (job.canceled) throw new Error('canceled')
     if (i.filename === '.' || i.filename === '..') continue
     const child = posix.join(from, i.filename)
-    if (i.attrs.isDirectory()) steps.push(...(await planDownload(sftp, child, join(to, i.filename))))
+    if (i.attrs.isDirectory()) steps.push(...(await planDownload(sftp, child, join(to, i.filename), job)))
     else if (!i.attrs.isSymbolicLink() || (await isRemoteFile(sftp, child)))
       steps.push({ kind: 'file', from: child, to: join(to, i.filename), size: i.attrs.size })
   }
@@ -122,8 +137,8 @@ async function run(job: Job): Promise<void> {
     if (job.canceled) throw new Error('canceled')
     const upload = task.direction === 'upload'
     const steps = upload
-      ? await planUpload(task.source, task.target)
-      : await planDownload(sftp, task.source, task.target)
+      ? await planUpload(task.source, task.target, job)
+      : await planDownload(sftp, task.source, task.target, job)
     task.isDir = steps[0]?.kind === 'dir'
     task.total = steps.reduce((sum, s) => sum + (s.kind === 'file' ? s.size : 0), 0)
     emit(job, true)
@@ -187,6 +202,14 @@ export function retryTransfer(id: string): void {
   job.task.error = undefined
   emit(job, true)
   pump()
+}
+
+export function cancelTabTransfers(tabId: string): void {
+  for (const [id, job] of jobs) {
+    if (job.task.tabId === tabId && (job.task.status === 'queued' || job.task.status === 'running')) {
+      cancelTransfer(id)
+    }
+  }
 }
 
 export function clearTransfers(): void {

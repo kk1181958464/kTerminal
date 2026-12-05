@@ -421,6 +421,9 @@ function AppearanceSection(): React.JSX.Element {
           <Switch checked={!s.sidebarCollapsed} onChange={(v) => s.set({ sidebarCollapsed: !v })} />
         </Row>
         <CloseToTrayRow />
+        <Row title="启动时恢复上次的标签" desc="重新打开上次关闭时的 SSH 和本地终端标签并自动连接（之前的屏幕内容不会保留）">
+          <Switch checked={s.restoreTabs} onChange={(v) => s.set({ restoreTabs: v })} />
+        </Row>
       </Group>
     </>
   )

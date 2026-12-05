@@ -1,8 +1,9 @@
 import { app, BrowserWindow, dialog } from 'electron'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'fs'
 import { basename, extname, join } from 'path'
 import { randomUUID } from 'crypto'
 import type { CustomFont } from '../shared/types'
+import { writeJsonAtomic } from './atomic'
 
 const dir = (): string => join(app.getPath('userData'), 'fonts')
 const indexPath = (): string => join(dir(), 'index.json')
@@ -17,8 +18,7 @@ function load(): CustomFont[] {
 }
 
 function persist(list: CustomFont[]): void {
-  mkdirSync(dir(), { recursive: true })
-  writeFileSync(indexPath(), JSON.stringify(list, null, 2))
+  writeJsonAtomic(indexPath(), list)
 }
 
 /** Reads the family name from an SFNT (TTF/OTF) `name` table; null for other formats. */

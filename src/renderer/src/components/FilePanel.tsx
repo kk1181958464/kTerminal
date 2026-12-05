@@ -30,6 +30,7 @@ import {
   Pencil,
   RotateCw,
   Server,
+  TerminalSquare,
   Trash2,
   Upload
 } from 'lucide-react'
@@ -298,6 +299,13 @@ interface PaneProps {
 }
 
 type SortKey = 'name' | 'size' | 'mtime'
+const ROW_HEIGHT = 28
+const OVERSCAN = 10
+
+function cdInTerminal(tabId: string, dir: string): void {
+  const escaped = `'${dir.replace(/'/g, "'\\''")}'`
+  window.api.ssh.write(tabId, `cd ${escaped}\r`)
+}
 
 function FilePane({
   kind,
@@ -325,7 +333,11 @@ function FilePane({
   const other: Kind = kind === 'local' ? 'remote' : 'local'
   const isRemote = kind === 'remote'
   const rootRef = useRef<HTMLDivElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  const loadSeqRef = useRef(0)
   const [paneWidth, setPaneWidth] = useState(600)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [listHeight, setListHeight] = useState(400)
 
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setPaneWidth(entry.contentRect.width))
@@ -333,17 +345,29 @@ function FilePane({
     return () => observer.disconnect()
   }, [])
 
+  useEffect(() => {
+    const el = listRef.current
+    if (!el) return
+    const observer = new ResizeObserver(([entry]) => setListHeight(entry.contentRect.height))
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
   const load = useCallback(
     async (dir: string) => {
+      const seq = ++loadSeqRef.current
       setLoading(true)
       setError('')
       try {
-        setEntries(await api.list(dir))
+        const result = await api.list(dir)
+        if (seq !== loadSeqRef.current) return
+        setEntries(result)
       } catch (e) {
+        if (seq !== loadSeqRef.current) return
         setError(errorMessage(e))
         setEntries([])
       } finally {
-        setLoading(false)
+        if (seq === loadSeqRef.current) setLoading(false)
       }
     },
     [api]
@@ -352,6 +376,8 @@ function FilePane({
   useEffect(() => {
     setPathInput(path ?? '')
     setSelected(new Set())
+    if (listRef.current) listRef.current.scrollTop = 0
+    setScrollTop(0)
     if (path !== null && ready) load(path)
   }, [path, ready, load])
 
@@ -598,6 +624,12 @@ function FilePane({
         icon: ExternalLink,
         onClick: () => window.api.local.open(path)
       })
+    if (isRemote && path)
+      items.push({
+        label: '在终端中进入此目录',
+        icon: TerminalSquare,
+        onClick: () => cdInTerminal(tabId, path)
+      })
     if (path)
       items.push({
         label: '复制当前路径',
@@ -662,6 +694,11 @@ function FilePane({
     .filter(Boolean)
     .join(' ')
   const selectedSize = selection.reduce((sum, e) => sum + (e.isDir ? 0 : e.size), 0)
+  const virtualStart = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
+  const virtualEnd = Math.min(
+    visible.length,
+    Math.ceil((scrollTop + listHeight) / ROW_HEIGHT) + OVERSCAN
+  )
 
   const header = (key: SortKey, label: string, align = ''): React.JSX.Element => (
     <button
@@ -754,6 +791,16 @@ function FilePane({
             <Home size={13} />
           </button>
           {compact ? <span className="flex-1" /> : pathField}
+          {isRemote && (
+            <button
+              title="在终端中进入此目录 (cd)"
+              disabled={!ready || !path}
+              onClick={() => path && cdInTerminal(tabId, path)}
+              className="icon-btn disabled:opacity-30"
+            >
+              <TerminalSquare size={13} />
+            </button>
+          )}
           <button
             title="新建文件夹"
             disabled={!ready || atDrives}
@@ -793,6 +840,8 @@ function FilePane({
       </div>
 
       <div
+        ref={listRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
         onContextMenu={(e) => ready && blankMenu(e)}
         onMouseDown={(e) => e.target === e.currentTarget && setSelected(new Set())}
         onDragOver={(e) => path !== null && onDragOver(e, path)}
@@ -812,52 +861,59 @@ function FilePane({
         ) : error ? (
           <Placeholder icon={FolderInput} text={error} error />
         ) : (
-          visible.map((entry, index) => (
-            <div
-              key={entry.path}
-              draggable
-              onDragStart={(e) => onDragStart(e, entry)}
-              onDragOver={(e) => entry.isDir && onDragOver(e, entry.path)}
-              onDrop={(e) => entry.isDir && onDrop(e, entry.path)}
-              onMouseDown={(e) => {
-                if (e.button === 0) select(e, entry, index)
-              }}
-              onDoubleClick={() => open(entry)}
-              onContextMenu={(e) => rowMenu(e, entry)}
-              title={
-                showTime
-                  ? undefined
-                  : `${entry.name}\n${formatTime(entry.mtime)}${entry.permissions ? `  ${entry.permissions}` : ''}`
-              }
-              style={{ gridTemplateColumns }}
-              className={clsx(
-                'mx-1 grid h-7 cursor-default items-center gap-3 rounded-md px-2 text-[12.5px] transition-colors duration-100',
-                dropTarget === entry.path
-                  ? 'bg-accent/20 ring-1 ring-accent'
-                  : selected.has(entry.path)
-                    ? 'bg-accent/15 text-fg'
-                    : 'hover:bg-fg/[0.04]'
-              )}
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                <EntryIcon entry={entry} kind={kind} />
-                <span className={clsx('truncate', entry.name.startsWith('.') && 'opacity-60')}>
-                  {entry.name}
-                </span>
-              </span>
-              <span className="text-right text-[11.5px] text-dim tabular-nums">
-                {entry.isDir ? '' : formatSize(entry.size)}
-              </span>
-              {showTime && (
-                <span className="truncate text-[11.5px] text-dim tabular-nums">
-                  {formatTime(entry.mtime)}
-                </span>
-              )}
-              {showPerm && (
-                <span className="font-mono text-[11px] text-dim/80">{entry.permissions}</span>
-              )}
+          <div style={{ height: visible.length * ROW_HEIGHT, position: 'relative' }}>
+            <div style={{ transform: `translateY(${virtualStart * ROW_HEIGHT}px)` }}>
+              {visible.slice(virtualStart, virtualEnd).map((entry, offset) => {
+                const index = virtualStart + offset
+                return (
+                  <div
+                    key={entry.path}
+                    draggable
+                    onDragStart={(e) => onDragStart(e, entry)}
+                    onDragOver={(e) => entry.isDir && onDragOver(e, entry.path)}
+                    onDrop={(e) => entry.isDir && onDrop(e, entry.path)}
+                    onMouseDown={(e) => {
+                      if (e.button === 0) select(e, entry, index)
+                    }}
+                    onDoubleClick={() => open(entry)}
+                    onContextMenu={(e) => rowMenu(e, entry)}
+                    title={
+                      showTime
+                        ? undefined
+                        : `${entry.name}\n${formatTime(entry.mtime)}${entry.permissions ? `  ${entry.permissions}` : ''}`
+                    }
+                    style={{ gridTemplateColumns }}
+                    className={clsx(
+                      'mx-1 grid h-7 cursor-default items-center gap-3 rounded-md px-2 text-[12.5px] transition-colors duration-100',
+                      dropTarget === entry.path
+                        ? 'bg-accent/20 ring-1 ring-accent'
+                        : selected.has(entry.path)
+                          ? 'bg-accent/15 text-fg'
+                          : 'hover:bg-fg/[0.04]'
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <EntryIcon entry={entry} kind={kind} />
+                      <span className={clsx('truncate', entry.name.startsWith('.') && 'opacity-60')}>
+                        {entry.name}
+                      </span>
+                    </span>
+                    <span className="text-right text-[11.5px] text-dim tabular-nums">
+                      {entry.isDir ? '' : formatSize(entry.size)}
+                    </span>
+                    {showTime && (
+                      <span className="truncate text-[11.5px] text-dim tabular-nums">
+                        {formatTime(entry.mtime)}
+                      </span>
+                    )}
+                    {showPerm && (
+                      <span className="font-mono text-[11px] text-dim/80">{entry.permissions}</span>
+                    )}
+                  </div>
+                )
+              })}
             </div>
-          ))
+          </div>
         )}
         {ready && !error && !loading && visible.length === 0 && path !== null && (
           <Placeholder

@@ -12,6 +12,19 @@ export function promisify<T = void>(
   return new Promise((resolve, reject) => fn((err, result) => (err ? reject(err) : resolve(result as T))))
 }
 
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length)
+  let next = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await fn(items[i])
+    }
+  })
+  await Promise.all(workers)
+  return out
+}
+
 function modeString(mode: number): string {
   const type = (mode & 0o170000) === 0o040000 ? 'd' : (mode & 0o170000) === 0o120000 ? 'l' : '-'
   let bits = ''
@@ -69,17 +82,15 @@ export async function listLocal(dir: string): Promise<FileEntry[]> {
     }))
   }
   const dirents = await fsp.readdir(dir, { withFileTypes: true })
-  const entries = await Promise.all(
-    dirents.map(async (d) => {
-      const path = join(dir, d.name)
-      try {
-        const st = await fsp.stat(path)
-        return { name: d.name, path, isDir: st.isDirectory(), isLink: d.isSymbolicLink(), size: st.size, mtime: st.mtimeMs }
-      } catch {
-        return null // system files we cannot stat (pagefile.sys, etc.)
-      }
-    })
-  )
+  const entries = await mapLimit(dirents, 32, async (d) => {
+    const path = join(dir, d.name)
+    try {
+      const st = await fsp.stat(path)
+      return { name: d.name, path, isDir: st.isDirectory(), isLink: d.isSymbolicLink(), size: st.size, mtime: st.mtimeMs }
+    } catch {
+      return null // system files we cannot stat (pagefile.sys, etc.)
+    }
+  })
   return entries.filter((e): e is FileEntry => !!e)
 }
 
@@ -105,31 +116,28 @@ export async function remoteHome(tabId: string): Promise<string> {
 export async function listRemote(tabId: string, dir: string): Promise<FileEntry[]> {
   const sftp = await getSftp(tabId)
   const items = await promisify<FileEntryWithStats[]>((cb) => sftp.readdir(dir, cb))
-  return Promise.all(
-    items
-      .filter((i) => i.filename !== '.' && i.filename !== '..')
-      .map(async (i) => {
-        const path = posix.join(dir, i.filename)
-        const isLink = i.attrs.isSymbolicLink()
-        let isDir = i.attrs.isDirectory()
-        if (isLink) {
-          try {
-            isDir = (await promisify<Stats>((cb) => sftp.stat(path, cb))).isDirectory()
-          } catch {
-            // dangling link
-          }
-        }
-        return {
-          name: i.filename,
-          path,
-          isDir,
-          isLink,
-          size: i.attrs.size,
-          mtime: i.attrs.mtime * 1000,
-          permissions: modeString(i.attrs.mode)
-        }
-      })
-  )
+  const filtered = items.filter((i) => i.filename !== '.' && i.filename !== '..')
+  return mapLimit(filtered, 16, async (i) => {
+    const path = posix.join(dir, i.filename)
+    const isLink = i.attrs.isSymbolicLink()
+    let isDir = i.attrs.isDirectory()
+    if (isLink) {
+      try {
+        isDir = (await promisify<Stats>((cb) => sftp.stat(path, cb))).isDirectory()
+      } catch {
+        // dangling link
+      }
+    }
+    return {
+      name: i.filename,
+      path,
+      isDir,
+      isLink,
+      size: i.attrs.size,
+      mtime: i.attrs.mtime * 1000,
+      permissions: modeString(i.attrs.mode)
+    }
+  })
 }
 
 export async function mkdirRemote(tabId: string, dir: string, name: string): Promise<void> {

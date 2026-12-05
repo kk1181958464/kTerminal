@@ -8,6 +8,8 @@ import { AnimatePresence, motion } from 'framer-motion'
 import clsx from 'clsx'
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Copy,
   Eraser,
@@ -15,7 +17,9 @@ import {
   KeyRound,
   Loader2,
   RotateCw,
-  TextSelect
+  Search,
+  TextSelect,
+  X
 } from 'lucide-react'
 import type { Session } from '../../../shared/types'
 import { errorMessage, toast, toSessionInput, useStore, type Tab } from '../store'
@@ -23,6 +27,8 @@ import { terminalFontFamily, useSettings } from '../settings'
 import { termColors, terminalTheme } from '../theme'
 import { Highlighter } from '../highlight'
 import { EchoPredictor } from '../predict'
+import { subscribeTerminal } from '../termBus'
+import { findTermMatches, type TermMatch } from '../termSearch'
 import { FilePanel } from './FilePanel'
 
 const spring = { type: 'spring', stiffness: 380, damping: 38 } as const
@@ -87,6 +93,59 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
   }
 
   const canceledRef = useRef(false)
+  const mountedRef = useRef(true)
+  const suppressCopyRef = useRef(false)
+  const activeRef = useRef(active)
+  useEffect(() => {
+    activeRef.current = active
+  }, [active])
+
+  // Terminal search state (Ctrl+Shift+F / Cmd+F on macOS).
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchCase, setSearchCase] = useState(false)
+  const [searchMatches, setSearchMatches] = useState<TermMatch[]>([])
+  const [searchIndex, setSearchIndex] = useState(-1)
+  const searchInputRef = useRef<HTMLInputElement>(null)
+
+  const selectMatch = (match: TermMatch | undefined): void => {
+    const term = termRef.current
+    if (!term || !match) return
+    suppressCopyRef.current = true
+    term.select(match.col, match.row, match.len)
+    suppressCopyRef.current = false
+    const targetTop = Math.max(0, match.row - Math.floor(term.rows / 3))
+    term.scrollToLine(targetTop)
+  }
+
+  const runSearch = (query: string, caseSensitive: boolean, step = 0): void => {
+    const term = termRef.current
+    if (!term || !query) {
+      setSearchMatches([])
+      setSearchIndex(-1)
+      term?.clearSelection()
+      return
+    }
+    const matches = findTermMatches(term, query, caseSensitive)
+    setSearchMatches(matches)
+    if (!matches.length) {
+      setSearchIndex(-1)
+      term.clearSelection()
+      return
+    }
+    // Start from the bottom-most match (closest to current output) when opening a new search.
+    const next =
+      step === 0
+        ? matches.length - 1
+        : (searchIndex + step + matches.length) % matches.length
+    setSearchIndex(next)
+    selectMatch(matches[next])
+  }
+
+  const closeSearch = (): void => {
+    setSearchOpen(false)
+    termRef.current?.focus()
+  }
 
   const connect = async (secret?: string, remember = false): Promise<void> => {
     const term = termRef.current
@@ -96,9 +155,10 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
       updateTab(tab.id, { status: 'connecting', error: undefined })
       fit.fit()
       const res = await window.api.pty.spawn(tab.id, tab.shell?.id ?? '', term.cols, term.rows, tab.cwd)
+      if (!mountedRef.current) return
       if (res.ok) {
         updateTab(tab.id, { status: 'connected', cols: term.cols, rows: term.rows })
-        term.focus()
+        if (activeRef.current) term.focus()
       } else {
         updateTab(tab.id, { status: 'error', error: res.error })
       }
@@ -111,10 +171,11 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
     updateTab(tab.id, { status: 'connecting', error: undefined })
     fit.fit()
     const res = await window.api.ssh.connect(tab.id, session.id, term.cols, term.rows, secret)
+    if (!mountedRef.current) return
     if (res.ok) {
       updateTab(tab.id, { status: 'connected', cols: term.cols, rows: term.rows })
       if (remember && secret) saveSession({ ...toSessionInput(session), secret })
-      term.focus()
+      if (activeRef.current) term.focus()
     } else {
       if (canceledRef.current) {
         canceledRef.current = false
@@ -150,6 +211,7 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
   }
 
   useEffect(() => {
+    mountedRef.current = true
     const s = useSettings.getState()
     const term = new Terminal({
       fontFamily: terminalFontFamily(s.fontFamily),
@@ -168,7 +230,8 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
     const highlighter = new Highlighter(() => useSettings.getState().highlight)
     term.open(containerRef.current!)
     const stopClampingIme = clampCompositionView(containerRef.current!)
-    setWebgl(term, webglRef, !termColors(s.theme, s.accent).background.startsWith('rgba'))
+    // Only the active tab holds a WebGL context so opening many tabs never exhausts browser limits.
+    setWebgl(term, webglRef, activeRef.current && !termColors(s.theme, s.accent).background.startsWith('rgba'))
     fit.fit()
     termRef.current = term
     fitRef.current = fit
@@ -221,12 +284,32 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
       }
     }
 
-    // Ctrl+Shift+C / Ctrl+Shift+V copy & paste. Plain Ctrl+V pastes too
-    // (Windows/Linux have no app menu supplying it). preventDefault stops the browser's own paste
-    // event, which xterm would handle as a second paste.
+    const openSearch = (): void => {
+      setSearchOpen(true)
+      const sel = term.hasSelection() ? term.getSelection().trim() : ''
+      if (sel && !sel.includes('\n')) setSearchQuery(sel)
+      requestAnimationFrame(() => {
+        searchInputRef.current?.focus()
+        searchInputRef.current?.select()
+      })
+    }
+
+    // Ctrl+Shift+C / Ctrl+Shift+V copy & paste, Ctrl+Shift+F (or Cmd+F on macOS) opens search.
+    // Plain Ctrl+V pastes too (Windows/Linux have no app menu supplying it).
     const mac = window.electron.process.platform === 'darwin'
     term.attachCustomKeyEventHandler((e) => {
-      if (e.type !== 'keydown' || !e.ctrlKey || e.altKey || e.metaKey) return true
+      if (e.type !== 'keydown') return true
+      if (mac && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.code === 'KeyF') {
+        e.preventDefault()
+        openSearch()
+        return false
+      }
+      if (!e.ctrlKey || e.altKey || e.metaKey) return true
+      if (e.shiftKey && e.code === 'KeyF') {
+        e.preventDefault()
+        openSearch()
+        return false
+      }
       if (e.shiftKey && e.code === 'KeyC') {
         e.preventDefault()
         copy()
@@ -247,7 +330,7 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
       return true
     })
     term.onSelectionChange(() => {
-      if (useSettings.getState().copyOnSelect) copy()
+      if (!suppressCopyRef.current && useSettings.getState().copyOnSelect) copy()
     })
 
     const onContextMenu = (e: MouseEvent): void => {
@@ -271,6 +354,7 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
           items: [
             { label: '复制', icon: Copy, hint: 'Ctrl+Shift+C', disabled: !term.hasSelection(), onClick: copy },
             { label: '粘贴', icon: ClipboardPaste, hint: 'Ctrl+Shift+V', onClick: paste },
+            { label: '查找', icon: Search, hint: mac ? '⌘F' : 'Ctrl+Shift+F', onClick: openSearch },
             { label: '全选', icon: TextSelect, onClick: () => term.selectAll() },
             { label: '清屏', icon: Eraser, onClick: () => term.clear() },
             ...(tab.kind === 'ssh'
@@ -326,23 +410,24 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
       window.api.ssh.resize(tab.id, cols, rows)
       updateTab(tab.id, { cols, rows })
     })
-    const offData = window.api.ssh.onData((id, data) => {
-      if (id !== tab.id) return
-      if (!predictor) return term.write(highlighter.process(data))
-      // Swallowed segments were already drawn by a prediction; the highlighter still sees them so its
-      // command-line tracking stays in step with the server.
-      let out = ''
-      for (const seg of predictor.onOutput(data)) {
-        const colored = highlighter.process(seg.text)
-        if (!seg.swallow) out += colored
+    const unsubscribe = subscribeTerminal(
+      tab.id,
+      (data) => {
+        if (!predictor) return term.write(highlighter.process(data))
+        // Swallowed segments were already drawn by a prediction; the highlighter still sees them so its
+        // command-line tracking stays in step with the server.
+        let out = ''
+        for (const seg of predictor.onOutput(data)) {
+          const colored = highlighter.process(seg.text)
+          if (!seg.swallow) out += colored
+        }
+        if (out) term.write(out)
+      },
+      (reason) => {
+        term.write(`\r\n\x1b[2m—— ${tab.kind === 'local' ? '进程已退出' : '连接已断开'} ——\x1b[0m\r\n`)
+        updateTab(tab.id, { status: 'closed', error: reason })
       }
-      if (out) term.write(out)
-    })
-    const offClosed = window.api.ssh.onClosed((id, reason) => {
-      if (id !== tab.id) return
-      term.write(`\r\n\x1b[2m—— ${tab.kind === 'local' ? '进程已退出' : '连接已断开'} ——\x1b[0m\r\n`)
-      updateTab(tab.id, { status: 'closed', error: reason })
-    })
+    )
     // Refit only once the size settles: refitting on every frame of a panel animation
     // re-renders the canvas and resizes the remote PTY each time, which flickers.
     let fitTimer: number | undefined
@@ -363,6 +448,7 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
 
     const container = containerRef.current!
     return () => {
+      mountedRef.current = false
       clearTimeout(fitTimer)
       observer.disconnect()
       stopClampingIme()
@@ -370,21 +456,28 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
       container.removeEventListener('paste', onPaste, true)
       container.removeEventListener('dragover', onDragOver)
       container.removeEventListener('drop', onDrop)
-      offData()
-      offClosed()
+      unsubscribe()
       window.api.ssh.close(tab.id)
       window.api.edit.release(tab.id)
+      webglRef.current?.dispose()
+      webglRef.current = null
       term.dispose()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id])
+
+  // Only the active tab holds a WebGL context (and glass themes use the DOM renderer).
+  useEffect(() => {
+    const term = termRef.current
+    if (!term) return
+    setWebgl(term, webglRef, active && !termColors(settings.theme, settings.accent).background.startsWith('rgba'))
+  }, [active, settings.theme, settings.accent])
 
   // Live-apply appearance settings.
   useEffect(() => {
     const term = termRef.current
     if (!term) return
     term.options.theme = termTheme
-    setWebgl(term, webglRef, !termColors(settings.theme, settings.accent).background.startsWith('rgba'))
     // Toggling forces xterm to re-measure glyphs once a custom font has loaded.
     term.options.fontFamily = 'monospace'
     term.options.fontFamily = terminalFontFamily(settings.fontFamily)
@@ -393,7 +486,7 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
     term.options.cursorStyle = settings.cursorStyle
     term.options.cursorBlink = settings.cursorBlink
     term.options.scrollback = settings.scrollback
-    fitRef.current?.fit()
+    if (activeRef.current) fitRef.current?.fit()
   }, [
     termTheme,
     fontsVersion,
@@ -404,6 +497,12 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
     settings.cursorBlink,
     settings.scrollback
   ])
+
+  useEffect(() => {
+    if (!searchOpen) return
+    runSearch(searchQuery, searchCase, 0)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchOpen, searchQuery, searchCase])
 
   // "system" theme can flip while the app runs.
   useEffect(() => {
@@ -457,6 +556,68 @@ export function TerminalView({ tab, active }: { tab: Tab; active: boolean }): Re
         </div>
 
         <AnimatePresence>
+          {searchOpen && (
+            <motion.div
+              key="search"
+              initial={{ opacity: 0, y: -8, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.97 }}
+              transition={{ duration: 0.14 }}
+              className="absolute top-2.5 right-3 z-20 flex items-center gap-1 rounded-xl border border-line bg-card/95 p-1.5 shadow-xl backdrop-blur"
+            >
+              <Search size={13} className="ml-1.5 shrink-0 text-dim" />
+              <input
+                ref={searchInputRef}
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault()
+                    closeSearch()
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault()
+                    runSearch(searchQuery, searchCase, e.shiftKey ? -1 : 1)
+                  }
+                }}
+                placeholder="查找终端输出…"
+                className="w-44 bg-transparent px-1.5 text-xs text-fg outline-none placeholder:text-dim/60"
+              />
+              {searchQuery && (
+                <span className="px-1 text-[11px] text-dim tabular-nums">
+                  {searchMatches.length ? `${searchIndex + 1}/${searchMatches.length}` : '无结果'}
+                </span>
+              )}
+              <button
+                title="区分大小写"
+                onClick={() => setSearchCase((v) => !v)}
+                className={clsx(
+                  'grid h-6 w-6 cursor-pointer place-items-center rounded-md font-mono text-[11px] transition-colors',
+                  searchCase ? 'bg-accent/18 text-accent' : 'text-dim hover:bg-fg/10 hover:text-fg'
+                )}
+              >
+                Aa
+              </button>
+              <button
+                title="上一个 (Shift+Enter)"
+                disabled={!searchMatches.length}
+                onClick={() => runSearch(searchQuery, searchCase, -1)}
+                className="icon-btn h-6 w-6 disabled:opacity-30"
+              >
+                <ChevronUp size={13} />
+              </button>
+              <button
+                title="下一个 (Enter)"
+                disabled={!searchMatches.length}
+                onClick={() => runSearch(searchQuery, searchCase, 1)}
+                className="icon-btn h-6 w-6 disabled:opacity-30"
+              >
+                <ChevronDown size={13} />
+              </button>
+              <button title="关闭 (Esc)" onClick={closeSearch} className="icon-btn h-6 w-6">
+                <X size={13} />
+              </button>
+            </motion.div>
+          )}
           {tab.status === 'connecting' && (
             <motion.div
               initial={{ opacity: 0, y: -8, scale: 0.96 }}

@@ -1,5 +1,4 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
-import { electronAPI } from '@electron-toolkit/preload'
 import type { Api } from '../shared/types'
 
 function listen<T extends unknown[]>(channel: string, cb: (...args: T) => void): () => void {
@@ -23,7 +22,9 @@ const api: Api = {
     resize: (tabId, cols, rows) => ipcRenderer.send('ssh:resize', tabId, cols, rows),
     close: (tabId) => ipcRenderer.send('ssh:close', tabId),
     onData: (cb) => listen('ssh:data', cb),
-    onClosed: (cb) => listen('ssh:closed', cb)
+    onClosed: (cb) => listen('ssh:closed', cb),
+    onVerifyHost: (cb) => listen('ssh:verifyHost', cb),
+    replyVerifyHost: (id, accepted) => ipcRenderer.send('ssh:verifyHostReply', id, accepted)
   },
   dialog: {
     openPrivateKey: () => ipcRenderer.invoke('dialog:openPrivateKey'),
@@ -97,16 +98,23 @@ const api: Api = {
   getPathForFile: (file) => webUtils.getPathForFile(file)
 }
 
+const runtimeInfo = {
+  process: {
+    platform: process.platform,
+    versions: process.versions
+  }
+}
+
 if (process.contextIsolated) {
   try {
-    contextBridge.exposeInMainWorld('electron', electronAPI)
+    contextBridge.exposeInMainWorld('electron', runtimeInfo)
     contextBridge.exposeInMainWorld('api', api)
   } catch (error) {
     console.error(error)
   }
 } else {
   // @ts-ignore (define in dts)
-  window.electron = electronAPI
+  window.electron = runtimeInfo
   // @ts-ignore (define in dts)
   window.api = api
 }

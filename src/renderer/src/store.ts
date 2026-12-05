@@ -103,6 +103,13 @@ export function toSessionInput(s: Session): SessionInput {
   }
 }
 
+function readNumber(key: string, fallback: number, min: number, max: number): number {
+  const raw = localStorage.getItem(key)
+  if (raw === null) return fallback
+  const value = Number(raw)
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
+}
+
 export const useStore = create<State>((set, get) => ({
   sessions: [],
   localShells: [],
@@ -117,10 +124,10 @@ export const useStore = create<State>((set, get) => ({
   editor: null,
   customFonts: [],
   fontsVersion: 0,
-  filePanelHeight: Number(localStorage.getItem('filePanelHeight')) || 320,
-  filePanelWidth: Number(localStorage.getItem('filePanelWidth')) || 440,
+  filePanelHeight: readNumber('filePanelHeight', 320, 120, 2000),
+  filePanelWidth: readNumber('filePanelWidth', 440, 240, 2000),
   // 0 and 1 are valid (a collapsed pane), so don't fall back on falsy values.
-  filePaneRatio: Number(localStorage.getItem('filePaneRatio') ?? 0.5),
+  filePaneRatio: readNumber('filePaneRatio', 0.5, 0, 1),
   toasts: [],
   tabRequest: null,
   modal: null,
@@ -237,6 +244,68 @@ export const useStore = create<State>((set, get) => ({
 
 export function requestTabs(ids: string[], action: 'reconnect' | 'disconnect'): void {
   useStore.setState({ tabRequest: { ids, action, at: Date.now() } })
+}
+
+const OPEN_TABS_KEY = 'kterminal-open-tabs'
+
+interface SavedTab {
+  kind: Tab['kind']
+  sessionId: string
+  shellId?: string
+  cwd?: string
+  filesOpen: boolean
+}
+
+let lastSavedTabsJson: string | null = null
+
+/** Remembers the open tabs; skips disk writes when only volatile fields (latency/status/size) changed. */
+export function saveOpenTabs(): void {
+  const { tabs, activeTabId } = useStore.getState()
+  const saved: SavedTab[] = tabs.map((t) => ({
+    kind: t.kind,
+    sessionId: t.sessionId,
+    shellId: t.shell?.id,
+    cwd: t.cwd,
+    filesOpen: t.filesOpen
+  }))
+  const json = JSON.stringify({ tabs: saved, active: tabs.findIndex((t) => t.id === activeTabId) })
+  if (json === lastSavedTabsJson) return
+  lastSavedTabsJson = json
+  localStorage.setItem(OPEN_TABS_KEY, json)
+}
+
+/** Reopens saved tabs whose session/shell still exists; each one reconnects as it mounts. */
+export function restoreOpenTabs(): void {
+  let data: { tabs: SavedTab[]; active: number }
+  try {
+    data = JSON.parse(localStorage.getItem(OPEN_TABS_KEY) ?? '')
+  } catch {
+    return
+  }
+  if (!Array.isArray(data?.tabs) || !data.tabs.length) return
+  const { sessions, localShells } = useStore.getState()
+  const tabs: Tab[] = []
+  let activeTabId: string | null = null
+  data.tabs.forEach((saved, index) => {
+    const base = { id: crypto.randomUUID(), status: 'connecting' as const, filesOpen: !!saved.filesOpen }
+    let tab: Tab | null = null
+    if (saved.kind === 'local') {
+      const shell = localShells.find((s) => s.id === saved.shellId)
+      if (shell) tab = { ...base, kind: 'local', sessionId: '', shell, cwd: saved.cwd, title: shell.name, filesOpen: false }
+    } else {
+      const session = sessions.find((s) => s.id === saved.sessionId)
+      if (session) tab = { ...base, kind: 'ssh', sessionId: session.id, title: session.name }
+    }
+    if (!tab) return
+    const same =
+      tab.kind === 'local'
+        ? tabs.filter((t) => t.kind === 'local' && t.shell?.id === tab!.shell?.id).length
+        : tabs.filter((t) => t.kind === 'ssh' && t.sessionId === tab!.sessionId).length
+    if (same) tab.title = `${tab.title} (${same + 1})`
+    tabs.push(tab)
+    if (index === data.active) activeTabId = tab.id
+  })
+  if (tabs.length) useStore.setState({ tabs, activeTabId: activeTabId ?? tabs[0].id })
 }
 
 let batchDone = 0

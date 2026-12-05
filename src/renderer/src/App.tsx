@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { MotionConfig } from 'framer-motion'
-import { toast, useStore } from './store'
+import { confirmDialog, restoreOpenTabs, saveOpenTabs, toast, useStore } from './store'
 import { useSettings } from './settings'
 import { applyTheme, resolveThemeId } from './theme'
 import { loadCustomFonts } from './fonts'
@@ -42,10 +42,53 @@ function App(): React.JSX.Element {
   useTheme()
 
   useEffect(() => {
-    loadSessions()
     loadCustomFonts()
-    window.api.pty.shells().then((localShells) => useStore.setState({ localShells }))
+    let cancelled = false
+    let unsubscribe: (() => void) | undefined
+    Promise.all([
+      loadSessions(),
+      window.api.pty.shells().then((localShells) => useStore.setState({ localShells }))
+    ]).then(() => {
+      if (cancelled) return
+      if (useSettings.getState().restoreTabs) restoreOpenTabs()
+      // Start recording only after restoring, so the empty startup state can't overwrite the list.
+      saveOpenTabs()
+      unsubscribe = useStore.subscribe((s, prev) => {
+        if (s.tabs !== prev.tabs || s.activeTabId !== prev.activeTabId) saveOpenTabs()
+      })
+    })
+    return () => {
+      cancelled = true
+      unsubscribe?.()
+    }
   }, [loadSessions])
+
+  useEffect(() => {
+    // Serialize host-key verification prompts so simultaneous connects don't clobber each other.
+    let queue = Promise.resolve()
+    const acceptedInSession = new Set<string>()
+    return window.api.ssh.onVerifyHost((prompt) => {
+      queue = queue.then(async () => {
+        const hostLabel = prompt.port === 22 ? prompt.host : `${prompt.host}:${prompt.port}`
+        const trustKey = `${hostLabel}\n${prompt.fingerprint}`
+        if (acceptedInSession.has(trustKey)) {
+          window.api.ssh.replyVerifyHost(prompt.id, true)
+          return
+        }
+        const changed = !!prompt.previousFingerprint
+        const ok = await confirmDialog({
+          title: changed ? '警告：主机密钥已变更' : '首次连接，确认主机指纹',
+          message: changed
+            ? `服务器 ${hostLabel} 的主机密钥与此前保存的记录不一致，可能存在中间人攻击或服务器已重装系统。\n\n原指纹：${prompt.previousFingerprint}\n新指纹（${prompt.keyType}）：${prompt.fingerprint}\n\n确认信任并更新记录吗？`
+            : `无法验证主机 ${hostLabel} 的真实性。\n\n密钥类型：${prompt.keyType}\n指纹：${prompt.fingerprint}\n\n确认信任并继续连接吗？`,
+          okText: changed ? '仍然信任并更新' : '信任并连接',
+          danger: changed
+        })
+        if (ok) acceptedInSession.add(trustKey)
+        window.api.ssh.replyVerifyHost(prompt.id, ok)
+      })
+    })
+  }, [])
 
   useEffect(() => window.api.transfer.onUpdate(upsertTransfer), [upsertTransfer])
 
@@ -83,9 +126,10 @@ function App(): React.JSX.Element {
 
   useEffect(() => {
     // Capture phase so the shortcut works even while the terminal has focus.
+    const mac = window.electron.process.platform === 'darwin'
     const onKey = (e: KeyboardEvent): void => {
       // Cmd on macOS, Ctrl elsewhere.
-      const mod = e.ctrlKey || e.metaKey
+      const mod = mac ? e.metaKey : e.ctrlKey
       if (mod && !e.shiftKey && !e.altKey && e.key === ',') {
         e.preventDefault()
         e.stopPropagation()
@@ -94,6 +138,37 @@ function App(): React.JSX.Element {
         e.preventDefault()
         e.stopPropagation()
         useStore.getState().openLocalTab()
+      } else if (
+        // Cmd+W on macOS, Ctrl+Shift+W elsewhere (leave plain Ctrl+W to bash/vim backward-kill-word).
+        !e.altKey &&
+        e.code === 'KeyW' &&
+        ((mac && e.metaKey && !e.ctrlKey && !e.shiftKey) || (!mac && e.ctrlKey && e.shiftKey && !e.metaKey))
+      ) {
+        const { activeTabId, closeTab } = useStore.getState()
+        if (!activeTabId) return
+        e.preventDefault()
+        e.stopPropagation()
+        closeTab(activeTabId)
+      } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
+        const { tabs, activeTabId, setActiveTab } = useStore.getState()
+        if (tabs.length < 2) return
+        e.preventDefault()
+        e.stopPropagation()
+        const idx = tabs.findIndex((t) => t.id === activeTabId)
+        const next = (idx + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length
+        setActiveTab(tabs[next].id)
+      } else if (
+        // Cmd+1..9 on macOS, Alt+1..9 on Windows/Linux to jump between tabs.
+        !e.shiftKey &&
+        /^Digit[1-9]$/.test(e.code) &&
+        ((mac && e.metaKey && !e.ctrlKey && !e.altKey) || (!mac && e.altKey && !e.ctrlKey && !e.metaKey))
+      ) {
+        const { tabs, setActiveTab } = useStore.getState()
+        const idx = Number(e.code.slice(5)) - 1
+        if (!tabs[idx]) return
+        e.preventDefault()
+        e.stopPropagation()
+        setActiveTab(tabs[idx].id)
       }
     }
     window.addEventListener('keydown', onKey, true)

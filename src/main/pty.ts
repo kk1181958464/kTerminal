@@ -1,11 +1,12 @@
 import type { WebContents } from 'electron'
 import { spawn as ptySpawn, type IPty } from '@lydell/node-pty'
-import { execFileSync } from 'child_process'
+import { execFile } from 'child_process'
 import { existsSync, statSync } from 'fs'
 import { homedir } from 'os'
 import { dirname, join } from 'path'
 import type { ConnectResult, LocalShell } from '../shared/types'
 import { findOnPath } from './paths'
+import { dropTerminalOutput, flushTerminalOutput, pushTerminalOutput } from './outputBatcher'
 
 interface ShellDef extends LocalShell {
   path: string
@@ -13,9 +14,23 @@ interface ShellDef extends LocalShell {
 }
 
 const ptys = new Map<string, IPty>()
-let shells: ShellDef[] | null = null
+let shellsPromise: Promise<ShellDef[]> | null = null
 
-function detectShells(): ShellDef[] {
+function detectWslDistro(wsl: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    // `wsl -l -q` prints UTF-16 and exits non-zero when no distro is installed.
+    execFile(wsl, ['-l', '-q'], { encoding: 'utf16le', timeout: 3000, windowsHide: true }, (err, stdout) => {
+      if (err) return resolve(null)
+      const distros = stdout
+        .split(/\r?\n/)
+        .map((s) => s.replace(/\0/g, '').trim())
+        .filter(Boolean)
+      resolve(distros[0] ?? null)
+    })
+  })
+}
+
+async function detectShells(): Promise<ShellDef[]> {
   if (process.platform !== 'win32') {
     const sh = process.env.SHELL || '/bin/bash'
     return [{ id: 'default', name: sh.split('/').pop() ?? 'shell', path: sh, args: ['-l'] }]
@@ -43,23 +58,20 @@ function detectShells(): ShellDef[] {
 
   const wsl = join(system32, 'wsl.exe')
   if (existsSync(wsl)) {
-    try {
-      // `wsl -l -q` prints UTF-16 and exits non-zero when no distro is installed.
-      const distros = execFileSync(wsl, ['-l', '-q'], { encoding: 'utf16le', timeout: 3000, windowsHide: true })
-        .split(/\r?\n/)
-        .map((s) => s.replace(/\0/g, '').trim())
-        .filter(Boolean)
-      if (distros.length) list.push({ id: 'wsl', name: `WSL (${distros[0]})`, path: wsl, args: [] })
-    } catch {
-      // No WSL distribution.
-    }
+    const distro = await detectWslDistro(wsl)
+    if (distro) list.push({ id: 'wsl', name: `WSL (${distro})`, path: wsl, args: [] })
   }
   return list
 }
 
-export function listShells(): LocalShell[] {
-  shells ??= detectShells()
-  return shells.map(({ id, name }) => ({ id, name }))
+function getShells(): Promise<ShellDef[]> {
+  shellsPromise ??= detectShells()
+  return shellsPromise
+}
+
+export async function listShells(): Promise<LocalShell[]> {
+  const list = await getShells()
+  return list.map(({ id, name }) => ({ id, name }))
 }
 
 function isDirectory(path: string): boolean {
@@ -74,17 +86,17 @@ function send(wc: WebContents, channel: string, ...args: unknown[]): void {
   if (!wc.isDestroyed()) wc.send(channel, ...args)
 }
 
-export function spawnLocal(
+export async function spawnLocal(
   wc: WebContents,
   tabId: string,
   shellId: string,
   cols: number,
   rows: number,
   cwd?: string
-): ConnectResult {
+): Promise<ConnectResult> {
   closeLocal(tabId)
-  shells ??= detectShells()
-  const shell = shells.find((s) => s.id === shellId) ?? shells[0]
+  const list = await getShells()
+  const shell = list.find((s) => s.id === shellId) ?? list[0]
   try {
     const p = ptySpawn(shell.path, shell.args, {
       name: 'xterm-256color',
@@ -95,10 +107,11 @@ export function spawnLocal(
     })
     ptys.set(tabId, p)
     // Reuses the SSH channels so the renderer treats local and remote tabs the same way.
-    p.onData((data) => send(wc, 'ssh:data', tabId, data))
+    p.onData((data) => pushTerminalOutput(wc, tabId, data))
     p.onExit(({ exitCode }) => {
       if (ptys.get(tabId) !== p) return
       ptys.delete(tabId)
+      flushTerminalOutput(tabId)
       send(wc, 'ssh:closed', tabId, exitCode ? `进程已退出（代码 ${exitCode}）` : undefined)
     })
     return { ok: true }
@@ -128,6 +141,7 @@ export function closeLocal(tabId: string): boolean {
   const p = ptys.get(tabId)
   if (!p) return false
   ptys.delete(tabId)
+  dropTerminalOutput(tabId)
   p.kill()
   return true
 }

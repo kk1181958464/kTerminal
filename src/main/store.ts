@@ -1,8 +1,9 @@
 import { app, safeStorage } from 'electron'
-import { existsSync, readFileSync, writeFileSync } from 'fs'
+import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { randomUUID } from 'crypto'
 import type { Session, SessionInput } from '../shared/types'
+import { writeJsonAtomic } from './atomic'
 
 type StoredSession = Omit<Session, 'hasSecret'> & { secret?: string }
 
@@ -18,7 +19,7 @@ function load(): StoredSession[] {
 }
 
 function persist(list: StoredSession[]): void {
-  writeFileSync(filePath(), JSON.stringify(list, null, 2))
+  writeJsonAtomic(filePath(), list)
 }
 
 function toSession({ secret, ...rest }: StoredSession): Session {
@@ -36,22 +37,33 @@ export function getSession(id: string): Session | undefined {
 
 export function getSecret(id: string): string | undefined {
   const secret = load().find((x) => x.id === id)?.secret
-  return secret ? safeStorage.decryptString(Buffer.from(secret, 'base64')) : undefined
+  if (!secret || !safeStorage.isEncryptionAvailable()) return undefined
+  try {
+    return safeStorage.decryptString(Buffer.from(secret, 'base64'))
+  } catch {
+    // Keyring unavailable or key rotated: let the renderer prompt for the secret again.
+    return undefined
+  }
 }
 
 export function saveSession({ secret, ...input }: SessionInput): Session {
   const list = load()
   const index = input.id ? list.findIndex((x) => x.id === input.id) : -1
   const existing = index >= 0 ? list[index] : undefined
+  let encrypted = existing?.secret
+  if (secret !== undefined) {
+    if (!secret) {
+      encrypted = undefined
+    } else if (!safeStorage.isEncryptionAvailable()) {
+      throw new Error('系统安全存储不可用，无法加密保存密码')
+    } else {
+      encrypted = safeStorage.encryptString(secret).toString('base64')
+    }
+  }
   const record: StoredSession = {
     ...input,
     id: existing?.id ?? randomUUID(),
-    secret:
-      secret === undefined
-        ? existing?.secret
-        : secret
-          ? safeStorage.encryptString(secret).toString('base64')
-          : undefined
+    secret: encrypted
   }
   if (index >= 0) list[index] = record
   else list.push(record)

@@ -65,6 +65,8 @@ export interface Settings {
   localCwd: string | null
   autoUpdate: boolean
   predictiveEcho: PredictMode
+  /** Reopen (and reconnect) the tabs that were open when the app last closed. */
+  restoreTabs: boolean
 }
 
 export const defaultSettings: Settings = {
@@ -88,7 +90,8 @@ export const defaultSettings: Settings = {
   defaultShell: null,
   localCwd: null,
   autoUpdate: true,
-  predictiveEcho: 'auto'
+  predictiveEcho: 'auto',
+  restoreTabs: false
 }
 
 interface SettingsState extends Settings {

@@ -1,9 +1,13 @@
 import { Client, type ClientChannel, type ConnectConfig, type SFTPWrapper } from 'ssh2'
+import { randomUUID } from 'crypto'
 import { readFileSync } from 'fs'
 import { StringDecoder } from 'string_decoder'
 import type { WebContents } from 'electron'
-import type { ConnectResult } from '../shared/types'
+import type { ConnectResult, HostKeyPrompt } from '../shared/types'
 import { getSecret, getSession } from './store'
+import { checkHostKey, trustHostKey } from './knownHosts'
+import { dropTerminalOutput, flushTerminalOutput, pushTerminalOutput } from './outputBatcher'
+import { cancelTabTransfers } from './transfer'
 
 interface Connection {
   client: Client
@@ -12,14 +16,24 @@ interface Connection {
   disposed?: boolean
   /** Settles a still-pending connect immediately (used when the user cancels). */
   cancel?: () => void
+  /** Cleans up any pending host-key verification prompt for this connection. */
+  verifyId?: string
 }
 
 type SshError = Error & { code?: string; level?: string }
 
 const connections = new Map<string, Connection>()
+const pendingVerifications = new Map<string, (accepted: boolean) => void>()
 
 function send(wc: WebContents, channel: string, ...args: unknown[]): void {
   if (!wc.isDestroyed()) wc.send(channel, ...args)
+}
+
+export function replyVerifyHost(id: string, accepted: boolean): void {
+  const resolve = pendingVerifications.get(id)
+  if (!resolve) return
+  pendingVerifications.delete(id)
+  resolve(accepted)
 }
 
 function describeError(err: SshError): { error: string; needAuth?: boolean } {
@@ -53,7 +67,7 @@ export function connectShell(
     host: session.host,
     port: session.port,
     username: session.username,
-    readyTimeout: 15000,
+    readyTimeout: 30000,
     keepaliveInterval: 30000,
     tryKeyboard: true
   }
@@ -73,16 +87,53 @@ export function connectShell(
     const conn: Connection = { client }
     connections.set(tabId, conn)
     let settled = false
+    let hostRejected = false
     let lastError: string | undefined
+
+    const clearPendingVerify = (): void => {
+      if (!conn.verifyId) return
+      pendingVerifications.delete(conn.verifyId)
+      conn.verifyId = undefined
+    }
 
     const fail = (err: SshError): void => {
       if (settled) return
       settled = true
+      clearPendingVerify()
       if (connections.get(tabId) === conn) connections.delete(tabId)
       client.end()
-      resolve({ ok: false, ...describeError(err) })
+      resolve(hostRejected ? { ok: false, error: '已拒绝信任该主机密钥' } : { ok: false, ...describeError(err) })
     }
     conn.cancel = () => fail(new Error('已取消'))
+
+    config.hostVerifier = (key: Buffer, verify: (valid: boolean) => void) => {
+      const check = checkHostKey(session.host, session.port, key)
+      if (check.status === 'trusted') return verify(true)
+      if (conn.disposed || wc.isDestroyed()) return verify(false)
+      const id = randomUUID()
+      conn.verifyId = id
+      pendingVerifications.set(id, (accepted) => {
+        conn.verifyId = undefined
+        if (conn.disposed || settled) return verify(false)
+        if (accepted) {
+          trustHostKey(session.host, session.port, check.keyType, check.fingerprint)
+          verify(true)
+        } else {
+          hostRejected = true
+          verify(false)
+        }
+      })
+      const prompt: HostKeyPrompt = {
+        id,
+        tabId,
+        host: session.host,
+        port: session.port,
+        keyType: check.keyType,
+        fingerprint: check.fingerprint,
+        previousFingerprint: check.status === 'changed' ? check.previousFingerprint : undefined
+      }
+      send(wc, 'ssh:verifyHost', prompt)
+    }
 
     client.on('ready', () => {
       client.shell({ term: 'xterm-256color', cols, rows }, (err, stream) => {
@@ -90,7 +141,7 @@ export function connectShell(
         settled = true
         conn.stream = stream
         const decoder = new StringDecoder('utf8')
-        const forward = (chunk: Buffer): void => send(wc, 'ssh:data', tabId, decoder.write(chunk))
+        const forward = (chunk: Buffer): void => pushTerminalOutput(wc, tabId, decoder.write(chunk))
         stream.on('data', forward)
         stream.stderr.on('data', forward)
         stream.on('close', () => client.end())
@@ -105,9 +156,14 @@ export function connectShell(
       else lastError = describeError(err).error
     })
     client.on('close', () => {
+      clearPendingVerify()
       if (connections.get(tabId) === conn) connections.delete(tabId)
       if (!settled) fail(new Error('连接已关闭'))
-      else if (conn.stream && !conn.disposed) send(wc, 'ssh:closed', tabId, lastError)
+      else if (conn.stream && !conn.disposed) {
+        flushTerminalOutput(tabId)
+        cancelTabTransfers(tabId)
+        send(wc, 'ssh:closed', tabId, lastError)
+      }
     })
     // Disable Nagle: otherwise each keystroke typed while an earlier one is still unacknowledged
     // waits for that ACK, adding up to a full round trip of input lag on slow links.
@@ -158,6 +214,8 @@ export function closeShell(tabId: string): void {
   if (!conn) return
   conn.disposed = true
   connections.delete(tabId)
+  dropTerminalOutput(tabId)
+  cancelTabTransfers(tabId)
   conn.cancel?.()
   // end() waits for a pending TCP handshake to time out; destroy() drops the socket right away.
   if (!conn.stream) conn.client.destroy()

@@ -6,7 +6,7 @@ import icon from '../../resources/icon.png?asset'
 import trayIcon from '../../resources/tray.ico?asset'
 import trayPng from '../../resources/tray.png?asset'
 import { deleteSession, listSessions, saveSession } from './store'
-import { closeAllShells, closeShell, connectShell, resizeShell, writeShell } from './ssh'
+import { closeAllShells, closeShell, connectShell, replyVerifyHost, resizeShell, writeShell } from './ssh'
 import * as files from './files'
 import { cancelTransfer, clearTransfers, retryTransfer, startTransfer } from './transfer'
 import { openRemoteFile, releaseAll, releaseTab, resolveEditor } from './edit'
@@ -126,6 +126,7 @@ function registerIpc(): void {
     resizeLocal(tabId, cols, rows) || resizeShell(tabId, cols, rows)
   )
   ipcMain.on('ssh:close', (_e, tabId: string) => closeLocal(tabId) || closeShell(tabId))
+  ipcMain.on('ssh:verifyHostReply', (_e, id: string, accepted: boolean) => replyVerifyHost(id, accepted))
   ipcMain.handle('pty:shells', () => listShells())
   ipcMain.handle('pty:spawn', (e, tabId: string, shellId: string, cols: number, rows: number, cwd?: string) =>
     spawnLocal(e.sender, tabId, shellId, cols, rows, cwd)
