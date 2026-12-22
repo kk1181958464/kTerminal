@@ -1,6 +1,6 @@
 import { BrowserWindow, dialog } from 'electron'
 import { existsSync, readFileSync, writeFileSync } from 'fs'
-import type { ConfigImportResult } from '../shared/types'
+import type { AuthType, ConfigImportResult, PortForwardRule } from '../shared/types'
 import { listSessions, saveSession } from './store'
 import { getSettings, updateSettings } from './settings'
 
@@ -19,8 +19,13 @@ interface ConfigFile {
     host: string
     port: number
     username: string
-    authType: 'password' | 'key'
+    authType: AuthType
     privateKeyPath?: string
+    color?: string
+    pinned?: boolean
+    startupCommand?: string
+    autoReconnect?: boolean
+    portForwards?: PortForwardRule[]
   }[]
 }
 
@@ -43,15 +48,35 @@ export async function exportConfig(win: BrowserWindow, settings: Record<string, 
     exportedAt: new Date().toISOString(),
     settings,
     app: { editorPath, closeToTray },
-    sessions: listSessions().map(({ name, group, host, port, username, authType, privateKeyPath }) => ({
-      name,
-      group,
-      host,
-      port,
-      username,
-      authType,
-      privateKeyPath
-    }))
+    sessions: listSessions().map(
+      ({
+        name,
+        group,
+        host,
+        port,
+        username,
+        authType,
+        privateKeyPath,
+        color,
+        pinned,
+        startupCommand,
+        autoReconnect,
+        portForwards
+      }) => ({
+        name,
+        group,
+        host,
+        port,
+        username,
+        authType,
+        privateKeyPath,
+        color,
+        pinned,
+        startupCommand,
+        autoReconnect,
+        portForwards
+      })
+    )
   }
   writeFileSync(result.filePath, JSON.stringify(config, null, 2))
   return result.filePath
@@ -87,8 +112,18 @@ export async function importConfig(win: BrowserWindow): Promise<ConfigImportResu
       host: s.host,
       port: Number(s.port) || 22,
       username: s.username,
-      authType: s.authType === 'key' ? ('key' as const) : ('password' as const),
-      privateKeyPath: typeof s.privateKeyPath === 'string' ? s.privateKeyPath : undefined
+      authType:
+        s.authType === 'key'
+          ? ('key' as const)
+          : s.authType === 'agent'
+            ? ('agent' as const)
+            : ('password' as const),
+      privateKeyPath: typeof s.privateKeyPath === 'string' ? s.privateKeyPath : undefined,
+      color: typeof s.color === 'string' ? s.color : undefined,
+      pinned: typeof s.pinned === 'boolean' ? s.pinned : undefined,
+      startupCommand: typeof s.startupCommand === 'string' ? s.startupCommand : undefined,
+      autoReconnect: typeof s.autoReconnect === 'boolean' ? s.autoReconnect : undefined,
+      portForwards: Array.isArray(s.portForwards) ? s.portForwards : undefined
     }
     if (existing.has(key(session))) {
       skipped++

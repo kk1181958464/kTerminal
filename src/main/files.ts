@@ -1,9 +1,9 @@
 import { app, shell } from 'electron'
 import { existsSync, promises as fsp } from 'fs'
-import { join, posix } from 'path'
+import { extname, join, posix } from 'path'
 import { homedir } from 'os'
 import type { FileEntryWithStats, SFTPWrapper, Stats } from 'ssh2'
-import type { FileEntry, LocalPlaces } from '../shared/types'
+import type { FileEntry, FilePreviewResult, LocalPlaces } from '../shared/types'
 import { getSftp } from './ssh'
 
 export function promisify<T = void>(
@@ -135,7 +135,8 @@ export async function listRemote(tabId: string, dir: string): Promise<FileEntry[
       isLink,
       size: i.attrs.size,
       mtime: i.attrs.mtime * 1000,
-      permissions: modeString(i.attrs.mode)
+      permissions: modeString(i.attrs.mode),
+      mode: i.attrs.mode & 0o777
     }
   })
 }
@@ -164,6 +165,80 @@ async function removeRemotePath(sftp: SFTPWrapper, path: string, isDir: boolean)
 export async function removeRemote(tabId: string, entries: FileEntry[]): Promise<void> {
   const sftp = await getSftp(tabId)
   for (const e of entries) await removeRemotePath(sftp, e.path, e.isDir && !e.isLink)
+}
+
+async function chmodRemoteTree(sftp: SFTPWrapper, path: string, mode: number, recursive: boolean): Promise<void> {
+  await promisify((cb) => sftp.chmod(path, mode, cb))
+  if (!recursive) return
+  const st = await promisify<Stats>((cb) => sftp.lstat(path, cb))
+  if (!st.isDirectory()) return
+  const items = await promisify<FileEntryWithStats[]>((cb) => sftp.readdir(path, cb))
+  for (const i of items) {
+    if (i.filename === '.' || i.filename === '..' || i.attrs.isSymbolicLink()) continue
+    await chmodRemoteTree(sftp, posix.join(path, i.filename), mode, i.attrs.isDirectory())
+  }
+}
+
+export async function chmodRemote(
+  tabId: string,
+  path: string,
+  mode: number,
+  recursive = false
+): Promise<void> {
+  const sftp = await getSftp(tabId)
+  await chmodRemoteTree(sftp, path, mode & 0o7777, recursive)
+}
+
+const IMAGE_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon'
+}
+
+function readRemoteSlice(sftp: SFTPWrapper, path: string, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    const stream = sftp.createReadStream(path, { start: 0, end: Math.max(0, maxBytes - 1) })
+    stream.on('data', (chunk: Buffer) => {
+      chunks.push(chunk)
+      total += chunk.length
+      if (total >= maxBytes) stream.destroy()
+    })
+    stream.on('error', (err) => {
+      if (total >= maxBytes) resolve(Buffer.concat(chunks, maxBytes))
+      else reject(err)
+    })
+    stream.on('close', () => resolve(Buffer.concat(chunks)))
+  })
+}
+
+export async function previewRemote(tabId: string, path: string): Promise<FilePreviewResult> {
+  const sftp = await getSftp(tabId)
+  const st = await promisify<Stats>((cb) => sftp.stat(path, cb))
+  const ext = extname(path).toLowerCase()
+  const mime = IMAGE_MIME[ext]
+  if (mime) {
+    const MAX_IMG = 4 * 1024 * 1024
+    if (st.size > MAX_IMG) throw new Error('图片超过 4 MB，建议下载后查看')
+    const data = st.size ? await readRemoteSlice(sftp, path, st.size) : Buffer.alloc(0)
+    return { kind: 'image', dataUrl: `data:${mime};base64,${data.toString('base64')}`, size: st.size }
+  }
+  const MAX_TEXT = 512 * 1024
+  const data = st.size ? await readRemoteSlice(sftp, path, Math.min(st.size, MAX_TEXT)) : Buffer.alloc(0)
+  // Reject binary payloads containing NUL bytes in the leading 4 KB.
+  if (data.subarray(0, 4096).includes(0)) throw new Error('该文件似乎是二进制文件，无法文本预览')
+  return {
+    kind: 'text',
+    content: data.toString('utf8'),
+    truncated: st.size > MAX_TEXT,
+    size: st.size
+  }
 }
 
 export function describeFsError(err: unknown): string {

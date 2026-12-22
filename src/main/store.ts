@@ -61,6 +61,7 @@ export function saveSession({ secret, ...input }: SessionInput): Session {
     }
   }
   const record: StoredSession = {
+    ...existing,
     ...input,
     id: existing?.id ?? randomUUID(),
     secret: encrypted
@@ -69,6 +70,14 @@ export function saveSession({ secret, ...input }: SessionInput): Session {
   else list.push(record)
   persist(list)
   return toSession(record)
+}
+
+export function touchSession(id: string): void {
+  const list = load()
+  const item = list.find((x) => x.id === id)
+  if (!item) return
+  item.lastConnectedAt = Date.now()
+  persist(list)
 }
 
 export function deleteSession(id: string): void {

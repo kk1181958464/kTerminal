@@ -117,15 +117,15 @@ export const themes: Record<ThemeId, ThemeDef> = {
     name: '玻璃 · 深色',
     dark: true,
     material: 'acrylic',
-    symbol: '#c9ccd6',
+    symbol: '#d4d8e4',
     solid: '#14161d',
     ui: {
-      app: 'rgba(14, 16, 24, 0.30)', term: 'rgba(10, 12, 18, 0.46)', panel: 'rgba(255, 255, 255, 0.06)',
-      card: 'rgba(30, 33, 45, 0.94)', line: 'rgba(255, 255, 255, 0.10)',
-      fg: '#eef0f6', dim: 'rgba(228, 232, 242, 0.62)', accent: '#7aa2ff', accentFg: '#0d1020',
+      app: 'rgba(14, 16, 24, 0.42)', term: 'rgba(10, 12, 18, 0.56)', panel: 'rgba(255, 255, 255, 0.08)',
+      card: 'rgba(24, 27, 38, 0.86)', line: 'rgba(255, 255, 255, 0.13)',
+      fg: '#f2f4fa', dim: 'rgba(232, 236, 246, 0.74)', accent: '#7aa2ff', accentFg: '#0d1020',
       ok: '#4ade94', err: '#ff6b74', warn: '#fbbf4d', folder: '#f5c95c'
     },
-    termFg: '#e4e7ef',
+    termFg: '#e8ebf3',
     ansi: ['#3a3f50', '#ff6b74', '#4ade94', '#fbd36b', '#7aa2ff', '#c39bff', '#5fd8e6', '#d6d9e3'],
     bright: ['#6b7186', '#ff8f96', '#7eeab5', '#ffe08f', '#9fbcff', '#d6b8ff', '#8ee6f0', '#ffffff']
   },
@@ -136,9 +136,9 @@ export const themes: Record<ThemeId, ThemeDef> = {
     symbol: '#3a3f4a',
     solid: '#eef1f6',
     ui: {
-      app: 'rgba(246, 248, 252, 0.36)', term: 'rgba(255, 255, 255, 0.50)', panel: 'rgba(0, 0, 0, 0.04)',
-      card: 'rgba(255, 255, 255, 0.95)', line: 'rgba(0, 0, 0, 0.09)',
-      fg: '#141820', dim: 'rgba(20, 24, 34, 0.58)', accent: '#2f6bff', accentFg: '#ffffff',
+      app: 'rgba(246, 248, 252, 0.48)', term: 'rgba(255, 255, 255, 0.62)', panel: 'rgba(0, 0, 0, 0.05)',
+      card: 'rgba(255, 255, 255, 0.88)', line: 'rgba(0, 0, 0, 0.11)',
+      fg: '#141820', dim: 'rgba(20, 24, 34, 0.68)', accent: '#2f6bff', accentFg: '#ffffff',
       ok: '#178a45', err: '#d4303a', warn: '#a36a00', folder: '#d9a514'
     },
     termFg: '#1a1f29',
@@ -183,15 +183,23 @@ export function themeLabel(theme: string): string {
   return findScheme(theme)?.name ?? themes[resolveThemeId(theme)].name
 }
 
+function setRgbaAlpha(color: string, alpha: number): string {
+  const clamped = Math.min(0.95, Math.max(0.15, alpha))
+  return color.replace(/rgba\(\s*([^,]+,\s*[^,]+,\s*[^,]+),\s*[^)]+\)/i, `rgba($1, ${clamped.toFixed(2)})`)
+}
+
 /** `withOverride` applies the user's terminal text color; theme previews pass false. */
 export function termColors(theme: string, accent: string | null, withOverride = true): TermColors {
-  const override = withOverride ? useSettings.getState().termForeground : null
+  const settings = useSettings.getState()
+  const override = withOverride ? settings.termForeground : null
   const scheme = findScheme(theme)
   if (scheme) return override ? { ...scheme.colors, foreground: override } : scheme.colors
   const t = themes[resolveThemeId(theme)]
   const cursor = accent ?? t.ui.accent
+  const background =
+    t.material === 'acrylic' && withOverride ? setRgbaAlpha(t.ui.term, settings.glassOpacity) : t.ui.term
   return {
-    background: t.ui.term,
+    background,
     foreground: override ?? t.termFg,
     cursor,
     selection: cursor,
@@ -300,15 +308,17 @@ export function fromWindowsTerminal(text: string): { name?: string; colors: Term
   }
 }
 
-export function applyTheme(id: ThemeId, accent: string | null, animate: boolean): void {
+export function applyTheme(id: ThemeId, accent: string | null, animate: boolean, glassOpacity = 0.56): void {
   const t = themes[id]
   const root = document.documentElement
   if (animate) {
     root.classList.add('theme-transition')
     setTimeout(() => root.classList.remove('theme-transition'), 350)
   }
+  const appBg = t.material === 'acrylic' ? setRgbaAlpha(t.ui.app, glassOpacity * 0.75) : t.ui.app
+  const termBg = t.material === 'acrylic' ? setRgbaAlpha(t.ui.term, glassOpacity) : t.ui.term
   const vars: Record<string, string> = {
-    app: t.ui.app, term: t.ui.term, panel: t.ui.panel, card: t.ui.card, line: t.ui.line,
+    app: appBg, term: termBg, panel: t.ui.panel, card: t.ui.card, line: t.ui.line,
     fg: t.ui.fg, dim: t.ui.dim, ok: t.ui.ok, err: t.ui.err, warn: t.ui.warn, folder: t.ui.folder,
     accent: accent ?? t.ui.accent,
     'accent-fg': accent ? '#ffffff' : t.ui.accentFg
@@ -316,5 +326,6 @@ export function applyTheme(id: ThemeId, accent: string | null, animate: boolean)
   for (const [k, v] of Object.entries(vars)) root.style.setProperty(`--c-${k}`, v)
   root.style.colorScheme = t.dark ? 'dark' : 'light'
   root.dataset.dark = String(t.dark)
-  window.api.window.setTheme(t.ui.app, t.symbol ?? t.ui.dim, t.material ?? 'none', t.solid ?? t.ui.app)
+  root.dataset.glass = String(t.material === 'acrylic')
+  window.api.window.setTheme(appBg, t.symbol ?? t.ui.dim, t.material ?? 'none', t.solid ?? t.ui.app)
 }

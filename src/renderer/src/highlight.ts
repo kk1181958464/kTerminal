@@ -1,4 +1,4 @@
-import type { HighlightRuleKey, HighlightSettings } from './settings'
+import type { HighlightRuleKey, HighlightSettings, TransparentBgMode } from './settings'
 
 interface RuleDef {
   key: HighlightRuleKey
@@ -94,6 +94,123 @@ const PROMPT_END = /[$#%>❯] $/
  * Stateful filter that colors plain terminal output before it reaches xterm.
  * Text the server already colored, and full-screen apps (alternate screen), pass through untouched.
  */
+function isDark256(idx: number, mode: TransparentBgMode): boolean {
+  if (!Number.isInteger(idx)) return false
+  if (idx === 0 || idx === 16) return true
+  if (mode === 'black') return idx >= 232 && idx <= 234
+  return idx === 8 || (idx >= 232 && idx <= 237)
+}
+
+function isDarkRgb(r: number, g: number, b: number, mode: TransparentBgMode): boolean {
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return false
+  const max = Math.max(r, g, b)
+  const min = Math.min(r, g, b)
+  const chroma = max - min
+  if (mode === 'black') return max <= 28 && chroma <= 14
+  return max <= 60 && chroma <= 26
+}
+
+/**
+ * Rewrites explicit black / near-black SGR background parameters to `49` (default terminal bg)
+ * so TUI apps like Grok CLI let kTerminal's translucent / theme background shine through while
+ * preserving foregrounds, bold/underline styles, and colored highlights or diff blocks.
+ */
+function rewriteDarkBgSgr(seq: string, mode: TransparentBgMode, inverseBefore: boolean): string {
+  if (mode === 'off' || seq[1] !== '[' || seq[seq.length - 1] !== 'm') return seq
+  const body = seq.slice(2, -1)
+  if (!body) return seq
+
+  const tokens = body.split(';')
+  const out: string[] = []
+  let changed = false
+  let inInverse = inverseBefore
+
+  for (let k = 0; k < tokens.length; k++) {
+    const tok = tokens[k]
+    if (tok.includes(':')) {
+      const sub = tok.split(':')
+      const code = Number(sub[0])
+      if (code === 48 && !inInverse) {
+        if (sub[1] === '5' && sub.length >= 3 && isDark256(Number(sub[2]), mode)) {
+          out.push('49')
+          changed = true
+          continue
+        }
+        if (sub[1] === '2') {
+          const offset = sub.length >= 6 ? 3 : sub.length >= 5 ? 2 : -1
+          if (
+            offset >= 0 &&
+            isDarkRgb(Number(sub[offset]), Number(sub[offset + 1]), Number(sub[offset + 2]), mode)
+          ) {
+            out.push('49')
+            changed = true
+            continue
+          }
+        }
+      }
+      out.push(tok)
+      continue
+    }
+
+    const p = tok === '' ? 0 : Number(tok)
+    if (p === 0) {
+      inInverse = false
+      out.push(tok)
+    } else if (p === 7) {
+      inInverse = true
+      out.push(tok)
+    } else if (p === 27) {
+      inInverse = false
+      out.push(tok)
+    } else if (p === 38 || p === 58) {
+      // Preserve extended foreground / underline color parameters verbatim so their indices aren't misread.
+      if (tokens[k + 1] === '5' && k + 2 < tokens.length) {
+        out.push(tok, tokens[k + 1], tokens[k + 2])
+        k += 2
+      } else if (tokens[k + 1] === '2' && k + 4 < tokens.length) {
+        out.push(tok, tokens[k + 1], tokens[k + 2], tokens[k + 3], tokens[k + 4])
+        k += 4
+      } else {
+        out.push(tok)
+      }
+    } else if (p === 40 || (p === 100 && mode === 'dark')) {
+      if (!inInverse) {
+        out.push('49')
+        changed = true
+      } else {
+        out.push(tok)
+      }
+    } else if (p === 48) {
+      if (tokens[k + 1] === '5' && k + 2 < tokens.length) {
+        if (!inInverse && isDark256(Number(tokens[k + 2]), mode)) {
+          out.push('49')
+          changed = true
+        } else {
+          out.push(tok, tokens[k + 1], tokens[k + 2])
+        }
+        k += 2
+      } else if (tokens[k + 1] === '2' && k + 4 < tokens.length) {
+        if (
+          !inInverse &&
+          isDarkRgb(Number(tokens[k + 2]), Number(tokens[k + 3]), Number(tokens[k + 4]), mode)
+        ) {
+          out.push('49')
+          changed = true
+        } else {
+          out.push(tok, tokens[k + 1], tokens[k + 2], tokens[k + 3], tokens[k + 4])
+        }
+        k += 4
+      } else {
+        out.push(tok)
+      }
+    } else {
+      out.push(tok)
+    }
+  }
+
+  return changed ? `\x1b[${out.join(';')}m` : seq
+}
+
 export class Highlighter {
   private pending = ''
   private colored = false
@@ -104,10 +221,14 @@ export class Highlighter {
   private cmdPos = 0
   private nameEnd = -1
 
-  constructor(private getSettings: () => HighlightSettings) {}
+  constructor(
+    private getSettings: () => HighlightSettings,
+    private getTransparentBg: () => TransparentBgMode = () => 'off'
+  ) {}
 
   process(chunk: string): string {
     const settings = this.getSettings()
+    const bgMode = this.getTransparentBg()
     const data = this.pending + chunk
     this.pending = ''
     let out = ''
@@ -124,8 +245,9 @@ export class Highlighter {
           break
         }
         const seq = data.slice(i, end)
+        const emitted = bgMode !== 'off' ? rewriteDarkBgSgr(seq, bgMode, this.inverse) : seq
         this.trackEscape(seq)
-        out += seq
+        out += emitted
         i = end
         continue
       }

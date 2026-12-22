@@ -1,4 +1,5 @@
 import type { WebContents } from 'electron'
+import { recordOutput } from './logger'
 
 interface Bucket {
   wc: WebContents
@@ -35,6 +36,7 @@ function schedule(tabId: string, b: Bucket): void {
  */
 export function pushTerminalOutput(wc: WebContents, tabId: string, chunk: string): void {
   if (!chunk) return
+  recordOutput(tabId, chunk)
   let b = buckets.get(tabId)
   if (!b) {
     emit(wc, tabId, chunk)

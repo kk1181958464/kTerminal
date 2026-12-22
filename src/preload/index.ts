@@ -13,11 +13,15 @@ const api: Api = {
   sessions: {
     list: () => ipcRenderer.invoke('sessions:list'),
     save: (input) => ipcRenderer.invoke('sessions:save', input),
-    remove: (id) => ipcRenderer.invoke('sessions:delete', id)
+    remove: (id) => ipcRenderer.invoke('sessions:delete', id),
+    touch: (id) => ipcRenderer.invoke('sessions:touch', id),
+    importSshConfig: () => ipcRenderer.invoke('sessions:importSshConfig')
   },
   ssh: {
     connect: (tabId, sessionId, cols, rows, secret) =>
       ipcRenderer.invoke('ssh:connect', tabId, sessionId, cols, rows, secret),
+    connectDirect: (tabId, target, cols, rows, secret) =>
+      ipcRenderer.invoke('ssh:connectDirect', tabId, target, cols, rows, secret),
     write: (tabId, data) => ipcRenderer.send('ssh:write', tabId, data),
     resize: (tabId, cols, rows) => ipcRenderer.send('ssh:resize', tabId, cols, rows),
     close: (tabId) => ipcRenderer.send('ssh:close', tabId),
@@ -25,6 +29,20 @@ const api: Api = {
     onClosed: (cb) => listen('ssh:closed', cb),
     onVerifyHost: (cb) => listen('ssh:verifyHost', cb),
     replyVerifyHost: (id, accepted) => ipcRenderer.send('ssh:verifyHostReply', id, accepted)
+  },
+  knownHosts: {
+    list: () => ipcRenderer.invoke('knownHosts:list'),
+    remove: (hostKey) => ipcRenderer.invoke('knownHosts:remove', hostKey),
+    clear: () => ipcRenderer.invoke('knownHosts:clear')
+  },
+  tunnels: {
+    list: (tabId) => ipcRenderer.invoke('tunnels:list', tabId),
+    start: (tabId, rule) => ipcRenderer.invoke('tunnels:start', tabId, rule),
+    stop: (tabId, ruleId) => ipcRenderer.invoke('tunnels:stop', tabId, ruleId),
+    onUpdate: (cb) => listen('tunnels:update', cb)
+  },
+  monitor: {
+    sample: (tabId) => ipcRenderer.invoke('monitor:sample', tabId)
   },
   dialog: {
     openPrivateKey: () => ipcRenderer.invoke('dialog:openPrivateKey'),
@@ -52,9 +70,12 @@ const api: Api = {
     list: (tabId, dir) => ipcRenderer.invoke('sftp:list', tabId, dir),
     mkdir: (tabId, dir, name) => ipcRenderer.invoke('sftp:mkdir', tabId, dir, name),
     rename: (tabId, dir, from, to) => ipcRenderer.invoke('sftp:rename', tabId, dir, from, to),
-    remove: (tabId, entries) => ipcRenderer.invoke('sftp:remove', tabId, entries)
+    remove: (tabId, entries) => ipcRenderer.invoke('sftp:remove', tabId, entries),
+    chmod: (tabId, path, mode, recursive) => ipcRenderer.invoke('sftp:chmod', tabId, path, mode, recursive),
+    preview: (tabId, path) => ipcRenderer.invoke('sftp:preview', tabId, path)
   },
   transfer: {
+    checkConflicts: (req) => ipcRenderer.invoke('transfer:checkConflicts', req),
     start: (req) => ipcRenderer.invoke('transfer:start', req),
     cancel: (id) => ipcRenderer.send('transfer:cancel', id),
     retry: (id) => ipcRenderer.send('transfer:retry', id),
@@ -88,7 +109,10 @@ const api: Api = {
   term: {
     clipboardHasImageOnly: () => ipcRenderer.invoke('clipboard:hasImageOnly'),
     stageClipboardImage: (tabId) => ipcRenderer.invoke('clipboard:stageImage', tabId),
-    stageFiles: (tabId, paths) => ipcRenderer.invoke('term:stageFiles', tabId, paths)
+    stageFiles: (tabId, paths) => ipcRenderer.invoke('term:stageFiles', tabId, paths),
+    exportLog: (defaultName, content) => ipcRenderer.invoke('term:exportLog', defaultName, content),
+    startRecording: (tabId, defaultName) => ipcRenderer.invoke('term:startRecording', tabId, defaultName),
+    stopRecording: (tabId) => ipcRenderer.invoke('term:stopRecording', tabId)
   },
   config: {
     export: (settings) => ipcRenderer.invoke('config:export', settings),

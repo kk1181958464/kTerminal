@@ -7,6 +7,7 @@ import { dirname, join } from 'path'
 import type { ConnectResult, LocalShell } from '../shared/types'
 import { findOnPath } from './paths'
 import { dropTerminalOutput, flushTerminalOutput, pushTerminalOutput } from './outputBatcher'
+import { stopRecording } from './logger'
 
 interface ShellDef extends LocalShell {
   path: string
@@ -16,16 +17,16 @@ interface ShellDef extends LocalShell {
 const ptys = new Map<string, IPty>()
 let shellsPromise: Promise<ShellDef[]> | null = null
 
-function detectWslDistro(wsl: string): Promise<string | null> {
+function detectWslDistros(wsl: string): Promise<string[]> {
   return new Promise((resolve) => {
     // `wsl -l -q` prints UTF-16 and exits non-zero when no distro is installed.
     execFile(wsl, ['-l', '-q'], { encoding: 'utf16le', timeout: 3000, windowsHide: true }, (err, stdout) => {
-      if (err) return resolve(null)
+      if (err) return resolve([])
       const distros = stdout
         .split(/\r?\n/)
         .map((s) => s.replace(/\0/g, '').trim())
-        .filter(Boolean)
-      resolve(distros[0] ?? null)
+        .filter((s) => s && !/^docker-desktop/i.test(s))
+      resolve(distros)
     })
   })
 }
@@ -58,8 +59,10 @@ async function detectShells(): Promise<ShellDef[]> {
 
   const wsl = join(system32, 'wsl.exe')
   if (existsSync(wsl)) {
-    const distro = await detectWslDistro(wsl)
-    if (distro) list.push({ id: 'wsl', name: `WSL (${distro})`, path: wsl, args: [] })
+    const distros = await detectWslDistros(wsl)
+    for (const distro of distros) {
+      list.push({ id: `wsl:${distro}`, name: `WSL (${distro})`, path: wsl, args: ['-d', distro] })
+    }
   }
   return list
 }
@@ -96,7 +99,10 @@ export async function spawnLocal(
 ): Promise<ConnectResult> {
   closeLocal(tabId)
   const list = await getShells()
-  const shell = list.find((s) => s.id === shellId) ?? list[0]
+  const shell =
+    list.find((s) => s.id === shellId) ??
+    (shellId === 'wsl' ? list.find((s) => s.id.startsWith('wsl:')) : undefined) ??
+    list[0]
   try {
     const p = ptySpawn(shell.path, shell.args, {
       name: 'xterm-256color',
@@ -112,6 +118,7 @@ export async function spawnLocal(
       if (ptys.get(tabId) !== p) return
       ptys.delete(tabId)
       flushTerminalOutput(tabId)
+      stopRecording(tabId)
       send(wc, 'ssh:closed', tabId, exitCode ? `进程已退出（代码 ${exitCode}）` : undefined)
     })
     return { ok: true }
@@ -142,6 +149,7 @@ export function closeLocal(tabId: string): boolean {
   if (!p) return false
   ptys.delete(tabId)
   dropTerminalOutput(tabId)
+  stopRecording(tabId)
   p.kill()
   return true
 }

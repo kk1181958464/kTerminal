@@ -1,4 +1,26 @@
-export type AuthType = 'password' | 'key'
+export type AuthType = 'password' | 'key' | 'agent'
+
+export type ForwardType = 'local' | 'remote' | 'dynamic'
+
+export interface PortForwardRule {
+  id: string
+  name?: string
+  type: ForwardType
+  bindHost: string
+  bindPort: number
+  targetHost?: string
+  targetPort?: number
+  autoStart?: boolean
+}
+
+export interface ActiveTunnel {
+  id: string
+  tabId: string
+  rule: PortForwardRule
+  status: 'active' | 'error'
+  connections: number
+  error?: string
+}
 
 export interface Session {
   id: string
@@ -10,6 +32,18 @@ export interface Session {
   authType: AuthType
   privateKeyPath?: string
   hasSecret: boolean
+  /** Optional accent color tag (e.g. red for production) shown on sidebar, tab & terminal. */
+  color?: string
+  pinned?: boolean
+  lastConnectedAt?: number
+  /** Another saved session's id to tunnel through (ProxyJump). */
+  jumpSessionId?: string
+  /** Optional shell command executed automatically right after SSH login. */
+  startupCommand?: string
+  /** Automatically reconnect with backoff if the connection drops unexpectedly. */
+  autoReconnect?: boolean
+  /** Port forwarding rules associated with this session. */
+  portForwards?: PortForwardRule[]
 }
 
 export interface SessionInput {
@@ -23,20 +57,75 @@ export interface SessionInput {
   privateKeyPath?: string
   /** undefined: keep the stored secret; '': clear it */
   secret?: string
+  color?: string
+  pinned?: boolean
+  lastConnectedAt?: number
+  jumpSessionId?: string
+  startupCommand?: string
+  autoReconnect?: boolean
+  portForwards?: PortForwardRule[]
+}
+
+export interface QuickConnectTarget {
+  host: string
+  port: number
+  username: string
+  authType?: AuthType
+  privateKeyPath?: string
 }
 
 export type ConnectResult = { ok: true } | { ok: false; error: string; needAuth?: boolean }
+
+export interface KnownHostRecord {
+  hostKey: string
+  keyType: string
+  fingerprint: string
+  addedAt: string
+}
+
+export interface SshConfigImportResult {
+  added: number
+  skipped: number
+  total: number
+}
+
+export interface ServerMetrics {
+  cpu: number
+  memUsed: number
+  memTotal: number
+  diskUsed: number
+  diskTotal: number
+  load: [number, number, number]
+  rxRate: number
+  txRate: number
+  uptime?: number
+}
+
+export type FilePreviewResult =
+  | { kind: 'text'; content: string; truncated: boolean; size: number }
+  | { kind: 'image'; dataUrl: string; size: number }
+
+export type ConflictPolicy = 'overwrite' | 'skip' | 'rename'
 
 export interface Api {
   sessions: {
     list(): Promise<Session[]>
     save(input: SessionInput): Promise<Session>
     remove(id: string): Promise<void>
+    touch(id: string): Promise<void>
+    importSshConfig(): Promise<SshConfigImportResult>
   }
   ssh: {
     connect(
       tabId: string,
       sessionId: string,
+      cols: number,
+      rows: number,
+      secret?: string
+    ): Promise<ConnectResult>
+    connectDirect(
+      tabId: string,
+      target: QuickConnectTarget,
       cols: number,
       rows: number,
       secret?: string
@@ -48,6 +137,20 @@ export interface Api {
     onClosed(cb: (tabId: string, reason?: string) => void): () => void
     onVerifyHost(cb: (prompt: HostKeyPrompt) => void): () => void
     replyVerifyHost(id: string, accepted: boolean): void
+  }
+  knownHosts: {
+    list(): Promise<KnownHostRecord[]>
+    remove(hostKey: string): Promise<void>
+    clear(): Promise<void>
+  }
+  tunnels: {
+    list(tabId: string): Promise<ActiveTunnel[]>
+    start(tabId: string, rule: PortForwardRule): Promise<ActiveTunnel>
+    stop(tabId: string, ruleId: string): Promise<void>
+    onUpdate(cb: (tabId: string, tunnels: ActiveTunnel[]) => void): () => void
+  }
+  monitor: {
+    sample(tabId: string): Promise<ServerMetrics | null>
   }
   dialog: {
     openPrivateKey(): Promise<string | null>
@@ -77,8 +180,11 @@ export interface Api {
     mkdir(tabId: string, dir: string, name: string): Promise<void>
     rename(tabId: string, dir: string, from: string, to: string): Promise<void>
     remove(tabId: string, entries: FileEntry[]): Promise<void>
+    chmod(tabId: string, path: string, mode: number, recursive?: boolean): Promise<void>
+    preview(tabId: string, path: string): Promise<FilePreviewResult>
   }
   transfer: {
+    checkConflicts(req: TransferRequest): Promise<string[]>
     start(req: TransferRequest): Promise<void>
     cancel(id: string): void
     retry(id: string): void
@@ -119,6 +225,9 @@ export interface Api {
     /** Saves the clipboard image where the tab's shell can read it (uploads for SSH tabs). */
     stageClipboardImage(tabId: string): Promise<string | null>
     stageFiles(tabId: string, paths: string[]): Promise<string[]>
+    exportLog(defaultName: string, content: string): Promise<string | null>
+    startRecording(tabId: string, defaultName: string): Promise<string | null>
+    stopRecording(tabId: string): Promise<void>
   }
   config: {
     /** Resolves with the saved file path, or null if cancelled. */
@@ -192,6 +301,7 @@ export interface FileEntry {
   size: number
   mtime: number
   permissions?: string
+  mode?: number
 }
 
 export type TransferDirection = 'upload' | 'download'
@@ -202,6 +312,7 @@ export interface TransferRequest {
   direction: TransferDirection
   sources: string[]
   targetDir: string
+  conflictPolicy?: ConflictPolicy
 }
 
 export interface TransferTask {

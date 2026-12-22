@@ -2,9 +2,11 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import type { CustomScheme } from './theme'
 import type { PredictMode } from './predict'
+import { defaultSnippets, type Snippet } from './snippets'
 
 export type CursorStyle = 'block' | 'bar' | 'underline'
 export type FilePanelPosition = 'right' | 'bottom'
+export type TransparentBgMode = 'off' | 'black' | 'dark'
 export type HighlightRuleKey =
   | 'url'
   | 'ip'
@@ -46,8 +48,13 @@ export interface Settings {
   accent: string | null
   /** Overrides the terminal's default text color for every theme; null keeps the theme's. */
   termForeground: string | null
+  /** Backdrop tint opacity (0.25–0.85) for glass/acrylic themes. */
+  glassOpacity: number
+  /** Rewrites explicit black/dark SGR backgrounds from TUI apps (e.g. Grok CLI) to default transparent bg on dark themes. */
+  transparentAppBg: TransparentBgMode
   animations: boolean
   sidebarCollapsed: boolean
+  sidebarWidth: number
   fontFamily: string
   fontSize: number
   lineHeight: number
@@ -67,6 +74,10 @@ export interface Settings {
   predictiveEcho: PredictMode
   /** Reopen (and reconnect) the tabs that were open when the app last closed. */
   restoreTabs: boolean
+  /** Show lightweight live server CPU/RAM/Disk/Net bar above SSH terminals. */
+  showMonitor: boolean
+  /** User-defined reusable command snippets. */
+  snippets: Snippet[]
 }
 
 export const defaultSettings: Settings = {
@@ -74,8 +85,11 @@ export const defaultSettings: Settings = {
   customSchemes: [],
   accent: null,
   termForeground: null,
+  glassOpacity: 0.56,
+  transparentAppBg: 'black',
   animations: true,
   sidebarCollapsed: false,
+  sidebarWidth: 252,
   fontFamily: 'Cascadia Mono',
   fontSize: 14,
   lineHeight: 1.2,
@@ -91,7 +105,9 @@ export const defaultSettings: Settings = {
   localCwd: null,
   autoUpdate: true,
   predictiveEcho: 'auto',
-  restoreTabs: false
+  restoreTabs: false,
+  showMonitor: false,
+  snippets: defaultSnippets
 }
 
 interface SettingsState extends Settings {
@@ -107,8 +123,13 @@ export const useSettings = create<SettingsState>()(
       ...defaultSettings,
       settingsOpen: false,
       set: (patch) => set(patch),
-      // Custom color schemes are user content, not preferences; keep them on reset.
-      reset: () => set((s) => ({ ...defaultSettings, customSchemes: s.customSchemes })),
+      // Custom color schemes and snippets are user content, not preferences; keep them on reset.
+      reset: () =>
+        set((s) => ({
+          ...defaultSettings,
+          customSchemes: s.customSchemes,
+          snippets: s.snippets
+        })),
       setSettingsOpen: (open) => set({ settingsOpen: open })
     }),
     {

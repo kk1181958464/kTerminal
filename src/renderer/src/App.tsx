@@ -13,23 +13,32 @@ import { SettingsDialog } from './components/SettingsDialog'
 import { StatusBar } from './components/StatusBar'
 import { Overlays } from './components/Overlays'
 import { TransferPopover } from './components/TransferPopover'
+import { CommandPalette } from './components/CommandPalette'
+import { SnippetsDrawer } from './components/SnippetsDrawer'
+import { TunnelDialog } from './components/TunnelDialog'
 
 function useTheme(): void {
   const theme = useSettings((s) => s.theme)
   const accent = useSettings((s) => s.accent)
   const schemes = useSettings((s) => s.customSchemes)
+  const glassOpacity = useSettings((s) => s.glassOpacity)
   const firstPaint = useRef(true)
 
   useEffect(() => {
     const apply = (): void =>
-      applyTheme(resolveThemeId(theme), accent, !firstPaint.current && useSettings.getState().animations)
+      applyTheme(
+        resolveThemeId(theme),
+        accent,
+        !firstPaint.current && useSettings.getState().animations,
+        glassOpacity
+      )
     apply()
     firstPaint.current = false
     if (theme !== 'system') return
     const media = window.matchMedia('(prefers-color-scheme: light)')
     media.addEventListener('change', apply)
     return () => media.removeEventListener('change', apply)
-  }, [theme, accent, schemes])
+  }, [theme, accent, schemes, glassOpacity])
 }
 
 function App(): React.JSX.Element {
@@ -37,6 +46,7 @@ function App(): React.JSX.Element {
   const tabs = useStore((s) => s.tabs)
   const activeTabId = useStore((s) => s.activeTabId)
   const upsertTransfer = useStore((s) => s.upsertTransfer)
+  const setTabTunnels = useStore((s) => s.setTabTunnels)
   const animations = useSettings((s) => s.animations)
 
   useTheme()
@@ -91,6 +101,7 @@ function App(): React.JSX.Element {
   }, [])
 
   useEffect(() => window.api.transfer.onUpdate(upsertTransfer), [upsertTransfer])
+  useEffect(() => window.api.tunnels.onUpdate(setTabTunnels), [setTabTunnels])
 
   useEffect(() => {
     window.api.edit.getEditor().then((editor) => useStore.setState({ editor }))
@@ -134,6 +145,14 @@ function App(): React.JSX.Element {
         e.preventDefault()
         e.stopPropagation()
         useSettings.getState().setSettingsOpen(true)
+      } else if (
+        (mod && !e.shiftKey && !e.altKey && e.code === 'KeyK') ||
+        (mod && e.shiftKey && !e.altKey && e.code === 'KeyP')
+      ) {
+        e.preventDefault()
+        e.stopPropagation()
+        const st = useStore.getState()
+        st.setCommandPaletteOpen(!st.commandPaletteOpen)
       } else if (mod && e.shiftKey && !e.altKey && e.code === 'KeyT') {
         e.preventDefault()
         e.stopPropagation()
@@ -190,6 +209,9 @@ function App(): React.JSX.Element {
         </div>
         <StatusBar />
         <TransferPopover />
+        <SnippetsDrawer />
+        <TunnelDialog />
+        <CommandPalette />
         <SessionDialog />
         <SettingsDialog />
         <Overlays />

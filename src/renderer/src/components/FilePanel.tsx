@@ -1,20 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
+import { AnimatePresence, motion } from 'framer-motion'
 import {
   ArrowUp,
   ChevronDown,
   ChevronUp,
   Copy,
   Download,
-  FilePen,
-  Settings2,
   ExternalLink,
   Eye,
   EyeOff,
   File,
   FileArchive,
   FileCode2,
+  FileDown,
   FileImage,
+  FilePen,
+  FileSearch,
+  FileStack,
   FileText,
   Folder,
   FolderInput,
@@ -23,19 +26,23 @@ import {
   FolderSymlink,
   HardDrive,
   Home,
-  Monitor,
   Laptop,
-  FileDown,
-  FileStack,
+  Link2,
+  Monitor,
   Pencil,
   RotateCw,
+  Search,
   Server,
+  Settings2,
+  Shield,
   TerminalSquare,
   Trash2,
-  Upload
+  Upload,
+  X
 } from 'lucide-react'
-import type { FileEntry, TransferDirection } from '../../../shared/types'
+import type { ConflictPolicy, FileEntry, FilePreviewResult, TransferDirection } from '../../../shared/types'
 import {
+  choiceDialog,
   confirmDialog,
   errorMessage,
   openMenu,
@@ -43,7 +50,7 @@ import {
   promptDialog,
   toast,
   useStore,
-  type MenuItem,
+  type MenuEntry,
   type Tab
 } from '../store'
 import { formatSize, formatTime } from '../format'
@@ -61,7 +68,6 @@ interface PaneApi {
 }
 
 function parentOf(kind: Kind, path: string): string | null {
-  // Remote paths, and local ones on macOS/Linux, are POSIX.
   if (kind === 'remote' || path.startsWith('/')) {
     if (path === '/') return null
     const i = path.replace(/\/+$/, '').lastIndexOf('/')
@@ -96,11 +102,16 @@ function EntryIcon({ entry, kind }: { entry: FileEntry; kind: Kind }): React.JSX
 }
 
 export function FilePanel({
-  tab,
+  paneId,
+  connected,
+  remoteCwd,
   host,
   stacked
 }: {
   tab: Tab
+  paneId: string
+  connected: boolean
+  remoteCwd?: string
   host: string
   /** Local above remote (right-side column) instead of side by side. */
   stacked: boolean
@@ -109,12 +120,20 @@ export function FilePanel({
   const setRatio = useStore((s) => s.setFilePaneRatio)
   const columnRef = useRef<HTMLDivElement>(null)
   const [dragRatio, setDragRatio] = useState<number | null>(null)
-  // Dragging close to either edge collapses that pane to a title bar.
   const snap = (v: number): number => (v < 0.12 ? 0 : v > 0.88 ? 1 : v)
   const localShare = snap(dragRatio ?? ratio)
-  const connected = tab.status === 'connected'
   const [localPath, setLocalPath] = useState<string | null>(null)
   const [remotePath, setRemotePath] = useState<string | null>(null)
+  const [followTerm, setFollowTerm] = useState(false)
+  const [prevCwd, setPrevCwd] = useState(remoteCwd)
+
+  // Auto-follow terminal's OSC 7 cwd when enabled.
+  if (remoteCwd !== prevCwd) {
+    setPrevCwd(remoteCwd)
+    if (followTerm && connected && remoteCwd && remoteCwd !== remotePath) {
+      setRemotePath(remoteCwd)
+    }
+  }
 
   useEffect(() => {
     window.api.local.home().then(setLocalPath)
@@ -123,22 +142,49 @@ export function FilePanel({
   useEffect(() => {
     if (connected && remotePath === null)
       window.api.sftp
-        .home(tab.id)
+        .home(paneId)
         .then(setRemotePath)
         .catch((e) => toast(`无法打开 SFTP：${errorMessage(e)}`, 'error'))
-  }, [connected, remotePath, tab.id])
+  }, [connected, remotePath, paneId])
 
-  const transfer = (
+  const transfer = async (
     direction: TransferDirection,
     sources: string[],
     targetDir: string | null
-  ): void => {
+  ): Promise<void> => {
     if (!sources.length) return
-    if (!connected) return toast('会话未连接', 'error')
+    if (!connected) {
+      toast('会话未连接', 'error')
+      return
+    }
     if (targetDir === null) return
-    if (direction === 'download' && !targetDir)
-      return toast('请先在本地面板打开一个文件夹', 'error')
-    window.api.transfer.start({ tabId: tab.id, direction, sources, targetDir })
+    if (direction === 'download' && !targetDir) {
+      toast('请先在本地面板打开一个文件夹', 'error')
+      return
+    }
+    const req = { tabId: paneId, direction, sources, targetDir }
+    let conflictPolicy: ConflictPolicy = 'overwrite'
+    try {
+      const conflicts = await window.api.transfer.checkConflicts(req)
+      if (conflicts.length) {
+        const preview =
+          conflicts.slice(0, 4).join('、') + (conflicts.length > 4 ? ` 等 ${conflicts.length} 项` : '')
+        const choice = await choiceDialog<ConflictPolicy>({
+          title: '目标位置已存在同名文件',
+          message: `以下项目在目标目录中已存在：\n${preview}\n\n请选择处理方式：`,
+          options: [
+            { value: 'skip', label: '跳过已有' },
+            { value: 'rename', label: '重命名保留' },
+            { value: 'overwrite', label: '覆盖', primary: true, danger: true }
+          ]
+        })
+        if (!choice) return
+        conflictPolicy = choice
+      }
+    } catch {
+      // Proceed with default overwrite if conflict check fails.
+    }
+    await window.api.transfer.start({ ...req, conflictPolicy })
   }
 
   const localApi = useMemo<PaneApi>(
@@ -153,13 +199,13 @@ export function FilePanel({
   )
   const remoteApi = useMemo<PaneApi>(
     () => ({
-      home: () => window.api.sftp.home(tab.id),
-      list: (dir) => window.api.sftp.list(tab.id, dir),
-      mkdir: (dir, name) => window.api.sftp.mkdir(tab.id, dir, name),
-      rename: (dir, from, to) => window.api.sftp.rename(tab.id, dir, from, to),
-      remove: (entries) => window.api.sftp.remove(tab.id, entries)
+      home: () => window.api.sftp.home(paneId),
+      list: (dir) => window.api.sftp.list(paneId, dir),
+      mkdir: (dir, name) => window.api.sftp.mkdir(paneId, dir, name),
+      rename: (dir, from, to) => window.api.sftp.rename(paneId, dir, from, to),
+      remove: (entries) => window.api.sftp.remove(paneId, entries)
     }),
-    [tab.id]
+    [paneId]
   )
 
   const startSplit = (e: React.MouseEvent): void => {
@@ -185,27 +231,35 @@ export function FilePanel({
   const localPane = (
     <FilePane
       kind="local"
-      tabId={tab.id}
+      tabId={paneId}
       title="本地"
       api={localApi}
       path={localPath}
       setPath={setLocalPath}
       ready
-      onSend={(paths) => transfer('upload', paths, remotePath)}
-      onReceive={(paths, dir) => transfer('download', paths, dir)}
+      onSend={(paths) => void transfer('upload', paths, remotePath)}
+      onReceive={(paths, dir) => void transfer('download', paths, dir)}
     />
   )
   const remotePane = (
     <FilePane
       kind="remote"
-      tabId={tab.id}
+      tabId={paneId}
       title={host}
       api={remoteApi}
       path={remotePath}
       setPath={setRemotePath}
       ready={connected}
-      onSend={(paths) => transfer('download', paths, localPath)}
-      onReceive={(paths, dir) => transfer('upload', paths, dir)}
+      followTerm={followTerm}
+      remoteCwd={remoteCwd}
+      onToggleFollow={() => {
+        const next = !followTerm
+        setFollowTerm(next)
+        if (next && remoteCwd) setRemotePath(remoteCwd)
+        toast(next ? '已开启跟随终端目录（需 Shell 支持 OSC 7）' : '已关闭跟随终端目录', 'info')
+      }}
+      onSend={(paths) => void transfer('download', paths, localPath)}
+      onReceive={(paths, dir) => void transfer('upload', paths, dir)}
     />
   )
 
@@ -220,7 +274,6 @@ export function FilePanel({
   const localCollapsed = localShare === 0
   const remoteCollapsed = localShare === 1
 
-  // Collapsed panes stay mounted (hidden) so their selection and scroll survive.
   return (
     <div ref={columnRef} className="flex h-full flex-col">
       {localCollapsed && <CollapsedPane kind="local" title="本地" onExpand={() => setRatio(0.5)} />}
@@ -292,9 +345,10 @@ interface PaneProps {
   path: string | null
   setPath(path: string): void
   ready: boolean
-  /** Transfer own entries to the other pane's current directory. */
+  followTerm?: boolean
+  remoteCwd?: string
+  onToggleFollow?: () => void
   onSend(paths: string[]): void
-  /** Transfer entries from the other side (or Explorer) into `dir` of this pane. */
   onReceive(paths: string[], dir: string): void
 }
 
@@ -315,6 +369,9 @@ function FilePane({
   path,
   setPath,
   ready,
+  followTerm,
+  remoteCwd,
+  onToggleFollow,
   onSend,
   onReceive
 }: PaneProps): React.JSX.Element {
@@ -326,7 +383,12 @@ function FilePane({
   const [sort, setSort] = useState<{ key: SortKey; asc: boolean }>({ key: 'name', asc: true })
   const [showHidden, setShowHidden] = useState(() => useSettings.getState().showHiddenFiles)
   const [pathInput, setPathInput] = useState('')
+  const [filterOpen, setFilterOpen] = useState(false)
+  const [filterText, setFilterText] = useState('')
   const [dropTarget, setDropTarget] = useState<string | null>(null)
+  const [chmodEntry, setChmodEntry] = useState<FileEntry | null>(null)
+  const [previewState, setPreviewState] = useState<{ entry: FileEntry; data: FilePreviewResult } | null>(null)
+
   const lastDone = useStore((s) => s.lastDone)
   const remoteChanged = useStore((s) => s.remoteChanged)
   const editor = useStore((s) => s.editor)
@@ -376,6 +438,7 @@ function FilePane({
   useEffect(() => {
     setPathInput(path ?? '')
     setSelected(new Set())
+    setFilterText('')
     if (listRef.current) listRef.current.scrollTop = 0
     setScrollTop(0)
     if (path !== null && ready) load(path)
@@ -397,7 +460,10 @@ function FilePane({
   }, [remoteChanged])
 
   const visible = useMemo(() => {
-    const list = entries.filter((e) => showHidden || !e.name.startsWith('.'))
+    const q = filterText.trim().toLowerCase()
+    const list = entries.filter(
+      (e) => (showHidden || !e.name.startsWith('.')) && (!q || e.name.toLowerCase().includes(q))
+    )
     const dir = sort.asc ? 1 : -1
     return list.sort((a, b) => {
       if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
@@ -405,7 +471,7 @@ function FilePane({
       if (sort.key === 'mtime' && a.mtime !== b.mtime) return (a.mtime - b.mtime) * dir
       return a.name.localeCompare(b.name, 'zh-CN', { numeric: true }) * dir
     })
-  }, [entries, showHidden, sort])
+  }, [entries, showHidden, filterText, sort])
 
   const selection = visible.filter((e) => selected.has(e.path))
   const parent = path === null ? null : parentOf(kind, path)
@@ -533,6 +599,15 @@ function FilePane({
     }
   }
 
+  const previewRemote = async (entry: FileEntry): Promise<void> => {
+    try {
+      const data = await window.api.sftp.preview(tabId, entry.path)
+      setPreviewState({ entry, data })
+    } catch (e) {
+      toast(`预览失败：${errorMessage(e)}`, 'error')
+    }
+  }
+
   const chooseEditor = async (): Promise<void> => {
     const chosen = await window.api.edit.chooseEditor()
     if (chosen) {
@@ -558,19 +633,24 @@ function FilePane({
       targets = [entry]
     }
     const single = targets.length === 1
-    const items: (MenuItem | 'sep')[] = []
+    const items: MenuEntry[] = []
     if (single && entry.isDir)
       items.push({ label: '打开', icon: FolderOpen, onClick: () => setPath(entry.path) })
     if (isRemote && single && !entry.isDir) {
       items.push({
+        label: '快速预览',
+        icon: FileSearch,
+        onClick: () => void previewRemote(entry)
+      })
+      items.push({
         label: '用本地编辑器打开',
         icon: FilePen,
         hint: editor?.name,
-        onClick: () => editRemote(entry)
+        onClick: () => void editRemote(entry)
       })
-      items.push({ label: '选择编辑器…', icon: Settings2, onClick: chooseEditor })
+      items.push({ label: '选择编辑器…', icon: Settings2, onClick: () => void chooseEditor() })
       if (editor?.custom)
-        items.push({ label: '恢复自动检测编辑器', icon: RotateCw, onClick: resetEditor })
+        items.push({ label: '恢复自动检测编辑器', icon: RotateCw, onClick: () => void resetEditor() })
       items.push('sep')
     }
     if (!atDrives)
@@ -595,7 +675,14 @@ function FilePane({
       )
     items.push('sep')
     if (!atDrives) {
-      items.push({ label: '重命名', icon: Pencil, disabled: !single, onClick: () => rename(entry) })
+      if (isRemote && single) {
+        items.push({
+          label: '修改权限 (chmod)…',
+          icon: Shield,
+          onClick: () => setChmodEntry(entry)
+        })
+      }
+      items.push({ label: '重命名', icon: Pencil, disabled: !single, onClick: () => void rename(entry) })
       items.push({
         label: '复制路径',
         icon: Copy,
@@ -606,7 +693,7 @@ function FilePane({
         label: `删除${targets.length > 1 ? ` ${targets.length} 项` : ''}`,
         icon: Trash2,
         danger: true,
-        onClick: () => remove(targets)
+        onClick: () => void remove(targets)
       })
     }
     openMenu(e, items)
@@ -614,9 +701,9 @@ function FilePane({
 
   const blankMenu = (e: React.MouseEvent): void => {
     setSelected(new Set())
-    const items: (MenuItem | 'sep')[] = [
+    const items: MenuEntry[] = [
       { label: '刷新', icon: RotateCw, onClick: refresh },
-      { label: '新建文件夹', icon: FolderPlus, disabled: atDrives, onClick: mkdir }
+      { label: '新建文件夹', icon: FolderPlus, disabled: atDrives, onClick: () => void mkdir() }
     ]
     if (!isRemote && path)
       items.push({
@@ -642,16 +729,16 @@ function FilePane({
   const onKeyDown = (e: React.KeyboardEvent): void => {
     if ((e.target as HTMLElement).tagName === 'INPUT') return
     if (e.key === 'Enter' && selection[0]) open(selection[0])
-    else if (e.key === 'Delete') remove(selection)
-    else if (e.key === 'F2' && selection.length === 1) rename(selection[0])
+    else if (e.key === 'Delete') void remove(selection)
+    else if (e.key === 'F2' && selection.length === 1) void rename(selection[0])
     else if (e.key === 'F5') refresh()
     else if (e.key === 'Backspace' && parent !== null) setPath(parent)
     else if (e.key === 'a' && e.ctrlKey) setSelected(new Set(visible.map((x) => x.path)))
+    else if (e.key === 'f' && e.ctrlKey) setFilterOpen(true)
     else return
     e.preventDefault()
   }
 
-  // ----- drag & drop -----
   const accepts = (e: React.DragEvent): boolean =>
     ready &&
     !atDrives &&
@@ -686,7 +773,6 @@ function FilePane({
     e.dataTransfer.effectAllowed = 'copy'
   }
 
-  // Narrow panes (e.g. the right-side column) drop the less important columns.
   const compact = paneWidth < 520
   const showTime = paneWidth >= 380
   const showPerm = isRemote && paneWidth >= 500
@@ -703,11 +789,7 @@ function FilePane({
   const header = (key: SortKey, label: string, align = ''): React.JSX.Element => (
     <button
       onClick={() => setSort((s) => ({ key, asc: s.key === key ? !s.asc : true }))}
-      className={clsx(
-        'cursor-pointer truncate hover:text-fg',
-        align,
-        sort.key === key && 'text-fg'
-      )}
+      className={clsx('cursor-pointer truncate hover:text-fg', align, sort.key === key && 'text-fg')}
     >
       {label}
       {sort.key === key && (sort.asc ? ' ↑' : ' ↓')}
@@ -741,7 +823,7 @@ function FilePane({
       tabIndex={0}
       onKeyDown={onKeyDown}
       data-pane={kind}
-      className="surface flex min-w-0 flex-1 flex-col overflow-hidden outline-none"
+      className="surface relative flex min-w-0 flex-1 flex-col overflow-hidden outline-none"
     >
       <div className="shrink-0 border-b border-line">
         <div className="flex h-9 items-center gap-0.5 px-2">
@@ -753,7 +835,7 @@ function FilePane({
           ) : (
             <button
               title="切换磁盘或常用位置"
-              onClick={(e) => openPlaces(e.currentTarget)}
+              onClick={(e) => void openPlaces(e.currentTarget)}
               className="mr-1.5 flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-md bg-fg/[0.05] px-2 text-[11px] text-dim transition hover:bg-fg/[0.1] hover:text-fg"
             >
               {atDrives ? <Monitor size={11} /> : <HardDrive size={11} />}
@@ -792,19 +874,44 @@ function FilePane({
           </button>
           {compact ? <span className="flex-1" /> : pathField}
           {isRemote && (
-            <button
-              title="在终端中进入此目录 (cd)"
-              disabled={!ready || !path}
-              onClick={() => path && cdInTerminal(tabId, path)}
-              className="icon-btn disabled:opacity-30"
-            >
-              <TerminalSquare size={13} />
-            </button>
+            <>
+              <button
+                title={
+                  followTerm
+                    ? `跟随终端目录中${remoteCwd ? ` (${remoteCwd})` : ''}`
+                    : '跟随终端目录 (OSC 7)'
+                }
+                disabled={!ready}
+                onClick={onToggleFollow}
+                className={clsx('icon-btn disabled:opacity-30', followTerm && 'text-accent')}
+              >
+                <Link2 size={13} />
+              </button>
+              <button
+                title="在终端中进入此目录 (cd)"
+                disabled={!ready || !path}
+                onClick={() => path && cdInTerminal(tabId, path)}
+                className="icon-btn disabled:opacity-30"
+              >
+                <TerminalSquare size={13} />
+              </button>
+            </>
           )}
+          <button
+            title="过滤当前目录文件 (Ctrl+F)"
+            disabled={!ready}
+            onClick={() => {
+              setFilterOpen((v) => !v)
+              if (filterOpen) setFilterText('')
+            }}
+            className={clsx('icon-btn disabled:opacity-30', (filterOpen || filterText) && 'text-accent')}
+          >
+            <Search size={13} />
+          </button>
           <button
             title="新建文件夹"
             disabled={!ready || atDrives}
-            onClick={mkdir}
+            onClick={() => void mkdir()}
             className="icon-btn disabled:opacity-30"
           >
             <FolderPlus size={14} />
@@ -825,8 +932,34 @@ function FilePane({
             <SendIcon size={14} />
           </button>
         </div>
-        {/* Narrow panes (the right-side column) give the path its own full-width row. */}
         {compact && <div className="px-2 pb-2">{pathField}</div>}
+        {filterOpen && (
+          <div className="flex items-center gap-1.5 border-t border-line/60 bg-panel/30 px-2 py-1.5">
+            <Search size={12} className="shrink-0 text-dim" />
+            <input
+              autoFocus
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setFilterText('')
+                  setFilterOpen(false)
+                }
+              }}
+              placeholder="输入文件名快速过滤…"
+              className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-dim/60"
+            />
+            {filterText && (
+              <button
+                onClick={() => setFilterText('')}
+                className="icon-btn h-5 w-5"
+                title="清空过滤"
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div
@@ -918,7 +1051,13 @@ function FilePane({
         {ready && !error && !loading && visible.length === 0 && path !== null && (
           <Placeholder
             icon={Folder}
-            text={isRemote ? '空文件夹，可将本地文件拖到这里上传' : '空文件夹'}
+            text={
+              filterText
+                ? `没有匹配「${filterText}」的项目`
+                : isRemote
+                  ? '空文件夹，可将本地文件拖到这里上传'
+                  : '空文件夹'
+            }
           />
         )}
       </div>
@@ -931,7 +1070,236 @@ function FilePane({
           </span>
         )}
       </div>
+
+      {chmodEntry && (
+        <ChmodModal
+          entry={chmodEntry}
+          onClose={() => setChmodEntry(null)}
+          onApply={async (mode, recursive) => {
+            try {
+              await window.api.sftp.chmod(tabId, chmodEntry.path, mode, recursive)
+              toast(`已更新权限：${chmodEntry.name} (${mode.toString(8).padStart(3, '0')})`, 'success')
+              setChmodEntry(null)
+              refresh()
+            } catch (e) {
+              toast(`修改权限失败：${errorMessage(e)}`, 'error')
+            }
+          }}
+        />
+      )}
+
+      {previewState && (
+        <PreviewModal
+          entry={previewState.entry}
+          data={previewState.data}
+          onEdit={() => {
+            const target = previewState.entry
+            setPreviewState(null)
+            void editRemote(target)
+          }}
+          onClose={() => setPreviewState(null)}
+        />
+      )}
     </div>
+  )
+}
+
+function ChmodModal({
+  entry,
+  onClose,
+  onApply
+}: {
+  entry: FileEntry
+  onClose: () => void
+  onApply: (mode: number, recursive: boolean) => Promise<void>
+}): React.JSX.Element {
+  const initialMode = entry.mode ?? (entry.isDir ? 0o755 : 0o644)
+  const [mode, setMode] = useState(initialMode)
+  const [octal, setOctal] = useState(initialMode.toString(8).padStart(3, '0'))
+  const [recursive, setRecursive] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const toggleBit = (bit: number): void => {
+    const next = mode ^ bit
+    setMode(next)
+    setOctal(next.toString(8).padStart(3, '0'))
+  }
+
+  const onOctalChange = (val: string): void => {
+    const cleaned = val.replace(/[^0-7]/g, '').slice(0, 4)
+    setOctal(cleaned)
+    if (cleaned) setMode(parseInt(cleaned, 8))
+  }
+
+  const groups = [
+    { label: '所有者 (User)', bits: [0o400, 0o200, 0o100] },
+    { label: '所属组 (Group)', bits: [0o040, 0o020, 0o010] },
+    { label: '其他人 (Other)', bits: [0o004, 0o002, 0o001] }
+  ]
+
+  return (
+    <div
+      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+      className="fixed inset-0 z-[58] grid place-items-center bg-black/50 backdrop-blur-sm"
+    >
+      <div className="w-[380px] rounded-2xl border border-line bg-card/95 p-5 shadow-2xl backdrop-blur-xl">
+        <div className="flex items-center gap-2.5">
+          <Shield size={16} className="text-accent" />
+          <h3 className="truncate text-[14.5px] font-medium">修改权限 · {entry.name}</h3>
+          <button onClick={onClose} className="icon-btn ml-auto">
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="mt-4 space-y-2">
+          <div className="grid grid-cols-[1fr_44px_44px_44px] items-center px-1 text-[11px] text-dim">
+            <span>角色</span>
+            <span className="text-center">读取</span>
+            <span className="text-center">写入</span>
+            <span className="text-center">执行</span>
+          </div>
+          {groups.map((g) => (
+            <div
+              key={g.label}
+              className="grid grid-cols-[1fr_44px_44px_44px] items-center rounded-lg bg-panel/45 px-2.5 py-2 text-xs"
+            >
+              <span className="text-fg/90">{g.label}</span>
+              {g.bits.map((bit) => (
+                <label key={bit} className="flex cursor-pointer justify-center">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(mode & bit)}
+                    onChange={() => toggleBit(bit)}
+                    className="accent-[var(--c-accent)]"
+                  />
+                </label>
+              ))}
+            </div>
+          ))}
+        </div>
+
+        <div className="mt-4 flex items-center gap-3">
+          <span className="text-xs text-dim">八进制权限值</span>
+          <input
+            value={octal}
+            onChange={(e) => onOctalChange(e.target.value)}
+            className="input h-8 w-24 font-mono text-xs"
+          />
+        </div>
+
+        {entry.isDir && (
+          <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-dim">
+            <input
+              type="checkbox"
+              checked={recursive}
+              onChange={(e) => setRecursive(e.target.checked)}
+              className="accent-[var(--c-accent)]"
+            />
+            递归应用到子目录及所有文件 (-R)
+          </label>
+        )}
+
+        <div className="mt-5 flex justify-end gap-2">
+          <button onClick={onClose} className="btn btn-ghost h-8 text-xs">
+            取消
+          </button>
+          <button
+            disabled={busy || !octal}
+            onClick={async () => {
+              setBusy(true)
+              await onApply(mode, recursive)
+              setBusy(false)
+            }}
+            className="btn btn-primary h-8 text-xs"
+          >
+            应用权限
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function PreviewModal({
+  entry,
+  data,
+  onEdit,
+  onClose
+}: {
+  entry: FileEntry
+  data: FilePreviewResult
+  onEdit: () => void
+  onClose: () => void
+}): React.JSX.Element {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  return (
+    <AnimatePresence>
+      <motion.div
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        exit={{ opacity: 0 }}
+        onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+        className="fixed inset-0 z-[58] grid place-items-center bg-black/55 backdrop-blur-sm"
+      >
+        <motion.div
+          initial={{ scale: 0.96, y: 10 }}
+          animate={{ scale: 1, y: 0 }}
+          className="flex h-[min(78vh,680px)] w-[min(820px,90vw)] flex-col overflow-hidden rounded-2xl border border-line bg-card/95 shadow-2xl backdrop-blur-xl"
+        >
+          <div className="flex shrink-0 items-center gap-3 border-b border-line px-5 py-3">
+            <FileSearch size={15} className="text-accent" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[13.5px] font-medium">{entry.name}</div>
+              <div className="truncate font-mono text-[11px] text-dim">
+                {entry.path} · {formatSize(data.size)}
+                {data.kind === 'text' && data.truncated ? ' · 仅显示前 512 KB' : ''}
+              </div>
+            </div>
+            {data.kind === 'text' && (
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(data.content)
+                  toast('已复制文件内容', 'success')
+                }}
+                className="btn btn-ghost h-7 px-2.5 text-xs"
+              >
+                <Copy size={12} />
+                复制
+              </button>
+            )}
+            <button onClick={onEdit} className="btn btn-primary h-7 px-2.5 text-xs">
+              <FilePen size={12} />
+              本地编辑
+            </button>
+            <button onClick={onClose} className="icon-btn">
+              <X size={15} />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-auto bg-term/80 p-4 select-text">
+            {data.kind === 'image' ? (
+              <div className="grid min-h-full place-items-center">
+                <img
+                  src={data.dataUrl}
+                  alt={entry.name}
+                  className="max-h-full max-w-full rounded-lg border border-line object-contain"
+                />
+              </div>
+            ) : (
+              <pre className="font-mono text-[12px] leading-relaxed break-pre-wrap whitespace-pre-wrap text-fg/90">
+                {data.content}
+              </pre>
+            )}
+          </div>
+        </motion.div>
+      </motion.div>
+    </AnimatePresence>
   )
 }
 

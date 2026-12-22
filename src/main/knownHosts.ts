@@ -2,6 +2,7 @@ import { app } from 'electron'
 import { createHash } from 'crypto'
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
+import type { KnownHostRecord } from '../shared/types'
 import { writeJsonAtomic } from './atomic'
 
 interface KnownHostEntry {
@@ -58,4 +59,21 @@ export function trustHostKey(host: string, port: number, keyType: string, finger
   const map = load()
   map[hostId(host, port)] = { keyType, fingerprint, addedAt: new Date().toISOString() }
   writeJsonAtomic(filePath(), map)
+}
+
+export function listKnownHosts(): KnownHostRecord[] {
+  return Object.entries(load())
+    .map(([hostKey, entry]) => ({ hostKey, ...entry }))
+    .sort((a, b) => b.addedAt.localeCompare(a.addedAt))
+}
+
+export function removeKnownHost(hostKey: string): void {
+  const map = load()
+  if (!(hostKey in map)) return
+  delete map[hostKey]
+  writeJsonAtomic(filePath(), map)
+}
+
+export function clearKnownHosts(): void {
+  writeJsonAtomic(filePath(), {})
 }

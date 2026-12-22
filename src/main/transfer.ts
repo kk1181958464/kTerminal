@@ -1,14 +1,15 @@
 import type { WebContents } from 'electron'
-import { promises as fsp } from 'fs'
-import { basename, dirname, join, posix } from 'path'
+import { createReadStream, createWriteStream, promises as fsp } from 'fs'
+import { basename, dirname, extname, join, posix } from 'path'
 import { randomUUID } from 'crypto'
 import type { FileEntryWithStats, SFTPWrapper, Stats } from 'ssh2'
-import type { TransferRequest, TransferTask } from '../shared/types'
-import { getClient, openSftp } from './ssh'
+import type { ConflictPolicy, TransferRequest, TransferTask } from '../shared/types'
+import { getClient, getSftp, openSftp } from './ssh'
 import { describeFsError, promisify } from './files'
 
 interface Job {
   task: TransferTask
+  policy: ConflictPolicy
   wc: WebContents
   sftp?: SFTPWrapper
   canceled?: boolean
@@ -35,8 +36,59 @@ function emit(job: Job, force = false): void {
   if (!job.wc.isDestroyed()) job.wc.send('transfer:update', { ...job.task })
 }
 
+async function localExists(p: string): Promise<boolean> {
+  try {
+    await fsp.lstat(p)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function remoteExists(sftp: SFTPWrapper, p: string): Promise<boolean> {
+  try {
+    await promisify<Stats>((cb) => sftp.lstat(p, cb))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Checks which source items already have a namesake in the destination directory. */
+export async function checkConflicts(req: TransferRequest): Promise<string[]> {
+  const isUpload = req.direction === 'upload'
+  const conflicts: string[] = []
+  const sftp = isUpload ? await getSftp(req.tabId) : null
+  for (const source of req.sources) {
+    const name = isUpload ? basename(source) : posix.basename(source)
+    const target = isUpload ? posix.join(req.targetDir, name) : join(req.targetDir, name)
+    const exists = isUpload ? await remoteExists(sftp!, target) : await localExists(target)
+    if (exists) conflicts.push(name)
+  }
+  return conflicts
+}
+
+async function uniqueName(
+  dir: string,
+  name: string,
+  isUpload: boolean,
+  sftp: SFTPWrapper
+): Promise<string> {
+  const ext = extname(name)
+  const stem = ext ? name.slice(0, -ext.length) : name
+  for (let i = 1; i < 1000; i++) {
+    const candidate = `${stem} (${i})${ext}`
+    const full = isUpload ? posix.join(dir, candidate) : join(dir, candidate)
+    const exists = isUpload ? await remoteExists(sftp, full) : await localExists(full)
+    if (!exists) return full
+  }
+  const fallback = `${stem} (${Date.now()})${ext}`
+  return isUpload ? posix.join(dir, fallback) : join(dir, fallback)
+}
+
 export function startTransfer(wc: WebContents, req: TransferRequest): void {
   const isUpload = req.direction === 'upload'
+  const policy: ConflictPolicy = req.conflictPolicy ?? 'overwrite'
   for (const source of req.sources) {
     const name = isUpload ? basename(source) : posix.basename(source)
     const task: TransferTask = {
@@ -53,7 +105,7 @@ export function startTransfer(wc: WebContents, req: TransferRequest): void {
       speed: 0,
       status: 'queued'
     }
-    const job: Job = { task, wc, lastEmit: 0, lastBytes: 0 }
+    const job: Job = { task, policy, wc, lastEmit: 0, lastBytes: 0 }
     jobs.set(task.id, job)
     emit(job, true)
   }
@@ -127,6 +179,26 @@ async function ensureRemoteDir(sftp: SFTPWrapper, path: string): Promise<void> {
   }
 }
 
+/** Streams a file from `offset` bytes onward to support resuming interrupted transfers. */
+function resumeStreamCopy(
+  src: NodeJS.ReadableStream,
+  dst: NodeJS.WritableStream,
+  offset: number,
+  onProgress: (bytes: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let copied = offset
+    src.on('data', (chunk: Buffer) => {
+      copied += chunk.length
+      onProgress(copied)
+    })
+    src.on('error', reject)
+    dst.on('error', reject)
+    dst.on('close', () => resolve())
+    src.pipe(dst)
+  })
+}
+
 async function run(job: Job): Promise<void> {
   const { task } = job
   Object.assign(task, { status: 'running', transferred: 0, total: 0, speed: 0, error: undefined })
@@ -136,9 +208,21 @@ async function run(job: Job): Promise<void> {
     const sftp = (job.sftp = await openSftp(getClient(task.tabId)))
     if (job.canceled) throw new Error('canceled')
     const upload = task.direction === 'upload'
+
+    // Apply top-level rename policy when destination already exists.
+    let targetRoot = task.target
+    if (job.policy === 'rename') {
+      const exists = upload ? await remoteExists(sftp, targetRoot) : await localExists(targetRoot)
+      if (exists) {
+        targetRoot = await uniqueName(task.targetDir, task.name, upload, sftp)
+        task.target = targetRoot
+        task.name = upload ? posix.basename(targetRoot) : basename(targetRoot)
+      }
+    }
+
     const steps = upload
-      ? await planUpload(task.source, task.target, job)
-      : await planDownload(sftp, task.source, task.target, job)
+      ? await planUpload(task.source, targetRoot, job)
+      : await planDownload(sftp, task.source, targetRoot, job)
     task.isDir = steps[0]?.kind === 'dir'
     task.total = steps.reduce((sum, s) => sum + (s.kind === 'file' ? s.size : 0), 0)
     emit(job, true)
@@ -151,16 +235,51 @@ async function run(job: Job): Promise<void> {
         else await fsp.mkdir(step.to, { recursive: true })
         continue
       }
+
+      if (job.policy === 'skip') {
+        const exists = upload ? await remoteExists(sftp, step.to) : await localExists(step.to)
+        if (exists) {
+          done += step.size
+          task.transferred = done
+          emit(job)
+          continue
+        }
+      }
+
       const onStep = (transferred: number): void => {
         task.transferred = done + transferred
         emit(job)
       }
+
       if (upload) {
-        await promisify((cb) => sftp.fastPut(step.from, step.to, { step: onStep }, cb))
+        // Resume from partial remote file if a previous attempt dropped mid-upload.
+        const remotePart = `${step.to}.ktpart`
+        const partStat = await promisify<Stats>((cb) => sftp.stat(remotePart, cb)).catch(() => null)
+        if (partStat && partStat.size > 0 && partStat.size < step.size) {
+          onStep(partStat.size)
+          const src = createReadStream(step.from, { start: partStat.size })
+          const dst = sftp.createWriteStream(remotePart, { flags: 'a' })
+          await resumeStreamCopy(src, dst, partStat.size, onStep)
+          await promisify((cb) => sftp.unlink(step.to, cb)).catch(() => {})
+          await promisify((cb) => sftp.rename(remotePart, step.to, cb))
+        } else {
+          await promisify((cb) => sftp.fastPut(step.from, step.to, { step: onStep }, cb))
+        }
       } else {
         await fsp.mkdir(dirname(step.to), { recursive: true })
-        job.partialLocal = step.to
-        await promisify((cb) => sftp.fastGet(step.from, step.to, { step: onStep }, cb))
+        const localPart = `${step.to}.ktpart`
+        const partStat = await fsp.stat(localPart).catch(() => null)
+        job.partialLocal = localPart
+        if (partStat && partStat.size > 0 && partStat.size < step.size) {
+          onStep(partStat.size)
+          const src = sftp.createReadStream(step.from, { start: partStat.size })
+          const dst = createWriteStream(localPart, { flags: 'a' })
+          await resumeStreamCopy(src, dst, partStat.size, onStep)
+          await fsp.rename(localPart, step.to)
+        } else {
+          await promisify((cb) => sftp.fastGet(step.from, localPart, { step: onStep }, cb))
+          await fsp.rename(localPart, step.to)
+        }
         job.partialLocal = undefined
       }
       done += step.size
@@ -171,7 +290,10 @@ async function run(job: Job): Promise<void> {
   } catch (err) {
     task.status = job.canceled ? 'canceled' : 'error'
     if (!job.canceled) task.error = describeFsError(err)
-    if (job.partialLocal) await fsp.rm(job.partialLocal, { force: true }).catch(() => {})
+    // Remove partial file only when canceled; keep `.ktpart` on network errors so Retry can resume!
+    if (job.canceled && job.partialLocal) {
+      await fsp.rm(job.partialLocal, { force: true }).catch(() => {})
+    }
   } finally {
     job.sftp?.end()
     job.sftp = undefined

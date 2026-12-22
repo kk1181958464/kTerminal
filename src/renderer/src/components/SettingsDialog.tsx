@@ -25,12 +25,22 @@ import {
   TerminalSquare,
   X,
   Plus,
+  ShieldCheck,
   Square,
   Underline,
   TextCursor
 } from 'lucide-react'
+import type { KnownHostRecord } from '../../../shared/types'
 import { confirmDialog, errorMessage, toast, useStore } from '../store'
-import { applyImportedSettings, exportableSettings, terminalFontFamily, useSettings, type CursorStyle, type FilePanelPosition } from '../settings'
+import {
+  applyImportedSettings,
+  exportableSettings,
+  terminalFontFamily,
+  useSettings,
+  type CursorStyle,
+  type FilePanelPosition,
+  type TransparentBgMode
+} from '../settings'
 import {
   accentPresets,
   contrastRatio,
@@ -50,12 +60,13 @@ import { defaultHighlight, type HighlightRuleKey } from '../settings'
 import { promptDialog } from '../store'
 import { Segmented, Switch } from './ui'
 
-type Section = 'appearance' | 'terminal' | 'files' | 'about'
+type Section = 'appearance' | 'terminal' | 'files' | 'security' | 'about'
 
 const sections: { id: Section; label: string; icon: typeof Palette }[] = [
   { id: 'appearance', label: '外观', icon: Palette },
   { id: 'terminal', label: '终端', icon: TerminalSquare },
   { id: 'files', label: '文件传输', icon: FolderSync },
+  { id: 'security', label: '安全与主机', icon: ShieldCheck },
   { id: 'about', label: '关于', icon: Info }
 ]
 
@@ -166,6 +177,7 @@ export function SettingsDialog(): React.JSX.Element {
                     {section === 'appearance' && <AppearanceSection />}
                     {section === 'terminal' && <TerminalSection />}
                     {section === 'files' && <FilesSection />}
+                    {section === 'security' && <SecuritySection />}
                     {section === 'about' && <AboutSection />}
                   </motion.div>
                 </AnimatePresence>
@@ -411,9 +423,48 @@ function AppearanceSection(): React.JSX.Element {
         </div>
       </Group>
 
+      {resolved.material === 'acrylic' && (
+        <Group title="玻璃效果">
+          <Row
+            title="背景不透明度"
+            desc="调高可增强亮色壁纸下的文字对比度，调低则更通透"
+          >
+            <div className="flex items-center gap-3">
+              <input
+                type="range"
+                min={0.25}
+                max={0.85}
+                step={0.02}
+                value={s.glassOpacity}
+                onChange={(e) => s.set({ glassOpacity: Number(e.target.value) })}
+                className="w-32 cursor-pointer"
+              />
+              <span className="w-10 text-right font-mono text-xs text-dim tabular-nums">
+                {Math.round(s.glassOpacity * 100)}%
+              </span>
+            </div>
+          </Row>
+        </Group>
+      )}
+
       <TermForegroundGroup />
 
       <Group title="界面">
+        <Row
+          title="穿透应用黑色背景"
+          desc="将 Grok CLI、Claude Code、vim 等全屏程序输出的纯黑/深色底色替换为默认背景，保留彩色高亮与按钮色（仅深色及玻璃深色主题生效）"
+        >
+          <Segmented<TransparentBgMode>
+            id="transparent-app-bg"
+            value={s.transparentAppBg}
+            onChange={(v) => s.set({ transparentAppBg: v })}
+            options={[
+              { value: 'off', label: '关闭' },
+              { value: 'black', label: '仅纯黑' },
+              { value: 'dark', label: '深色背景' }
+            ]}
+          />
+        </Row>
         <Row title="界面动画" desc="关闭后所有过渡动画将立即完成">
           <Switch checked={s.animations} onChange={(v) => s.set({ animations: v })} />
         </Row>
@@ -423,6 +474,9 @@ function AppearanceSection(): React.JSX.Element {
         <CloseToTrayRow />
         <Row title="启动时恢复上次的标签" desc="重新打开上次关闭时的 SSH 和本地终端标签并自动连接（之前的屏幕内容不会保留）">
           <Switch checked={s.restoreTabs} onChange={(v) => s.set({ restoreTabs: v })} />
+        </Row>
+        <Row title="显示服务器状态监控栏" desc="在已连接的 Linux SSH 终端顶部低频展示 CPU、内存、磁盘与网络速率">
+          <Switch checked={s.showMonitor} onChange={(v) => s.set({ showMonitor: v })} />
         </Row>
       </Group>
     </>
@@ -1273,6 +1327,121 @@ function FilesSection(): React.JSX.Element {
         <Row title="默认显示隐藏文件" desc="以 . 开头的文件和文件夹，对新打开的面板生效">
           <Switch checked={s.showHiddenFiles} onChange={(v) => s.set({ showHiddenFiles: v })} />
         </Row>
+      </Group>
+    </>
+  )
+}
+
+function SecuritySection(): React.JSX.Element {
+  const loadSessions = useStore((st) => st.loadSessions)
+  const [hosts, setHosts] = useState<KnownHostRecord[]>([])
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    let active = true
+    window.api.knownHosts
+      .list()
+      .then((list) => {
+        if (active) setHosts(list)
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const removeHost = async (hostKey: string): Promise<void> => {
+    await window.api.knownHosts.remove(hostKey)
+    setHosts((list) => list.filter((h) => h.hostKey !== hostKey))
+    toast(`已移除已知主机：${hostKey}`, 'info')
+  }
+
+  const clearHosts = async (): Promise<void> => {
+    const ok = await confirmDialog({
+      title: '清空所有已知主机指纹？',
+      message: '清空后，下次连接每台 SSH 服务器时都将重新弹出主机指纹确认窗口。',
+      okText: '全部清空',
+      danger: true
+    })
+    if (!ok) return
+    await window.api.knownHosts.clear()
+    setHosts([])
+    toast('已清空所有已知主机记录', 'success')
+  }
+
+  const doImportSshConfig = async (): Promise<void> => {
+    try {
+      const res = await window.api.sessions.importSshConfig()
+      await loadSessions()
+      toast(
+        `已从 ~/.ssh/config 导入：新增 ${res.added} 个会话${res.skipped ? `，跳过 ${res.skipped} 个已存在` : ''}`,
+        'success'
+      )
+    } catch (err) {
+      toast(`导入失败：${errorMessage(err)}`, 'error')
+    }
+  }
+
+  return (
+    <>
+      <Group title="SSH 配置导入">
+        <Row
+          title="从 ~/.ssh/config 导入会话"
+          desc="解析本机 OpenSSH 配置文件（支持 Host、HostName、Port、User、IdentityFile、ProxyJump 与 Include），已有相同会话自动跳过"
+        >
+          <button onClick={doImportSshConfig} className="btn btn-ghost h-8 px-3 text-xs">
+            <Download size={13} />
+            立即导入
+          </button>
+        </Row>
+      </Group>
+
+      <Group title={`已知主机指纹 (${hosts.length})`}>
+        <div className="mb-3 flex items-center justify-between text-xs text-dim">
+          <span>首次连接服务器时保存的 SSH 公钥指纹（TOFU）；若服务器重装系统导致指纹变更，可在此移除旧记录。</span>
+          {hosts.length > 0 && (
+            <button onClick={clearHosts} className="btn btn-ghost ml-3 h-7 shrink-0 px-2.5 text-xs text-err">
+              清空全部
+            </button>
+          )}
+        </div>
+        {loading ? (
+          <div className="py-6 text-center text-xs text-dim">正在读取…</div>
+        ) : hosts.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-line py-8 text-center text-xs text-dim">
+            暂无已保存的主机指纹
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {hosts.map((h) => (
+              <div
+                key={h.hostKey}
+                className="flex items-center gap-3 rounded-xl border border-line bg-panel/45 px-3.5 py-2.5"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-[12.5px]">
+                    <span className="font-mono font-medium text-fg">{h.hostKey}</span>
+                    <span className="rounded bg-fg/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-dim">
+                      {h.keyType}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-[11px] text-dim" title={h.fingerprint}>
+                    {h.fingerprint}
+                  </div>
+                </div>
+                <button
+                  title="移除此主机指纹"
+                  onClick={() => void removeHost(h.hostKey)}
+                  className="icon-btn text-dim hover:text-err"
+                >
+                  <Trash2 size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </Group>
     </>
   )
